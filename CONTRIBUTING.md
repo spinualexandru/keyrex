@@ -92,6 +92,40 @@ If you discover a vulnerability, **please do reach out**.
 
 ---
 
+## Publishing to crates.io
+
+The [Publish to crates.io workflow](https://github.com/spinualexandru/keyrex/actions/workflows/publish.yml)
+is run manually and reads the release version from the root `Cargo.toml`.
+
+Before the first run, add a GitHub trusted publisher in
+[keyrex's crates.io settings](https://crates.io/crates/keyrex/settings) with these values:
+
+| Field | Value |
+| --- | --- |
+| Repository owner | `spinualexandru` |
+| Repository name | `keyrex` |
+| Workflow filename | `publish.yml` |
+| Environment | `crates-io` |
+
+The publishing job uses the GitHub environment `crates-io`. If you configure
+deployment branch restrictions on that environment, allow the branch you intend
+to publish from. Authentication uses
+[crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing), so no
+crates.io API token needs to be stored in GitHub secrets.
+
+To publish, commit and push the desired version in `Cargo.toml` and the updated
+`Cargo.lock`. Once the workflow is on the default branch, open **Actions → Publish
+to crates.io → Run workflow** and select the branch or tag containing that commit.
+The workflow runs tests and a publish dry run, then creates and pushes an annotated
+`v<version>` tag before publishing. It reuses an existing tag only when it points
+to the selected commit; a conflicting tag stops the workflow without moving it.
+
+If publishing fails after tag creation, rerun the workflow for the same commit.
+The tag is retained for retries. If the version is already published on crates.io,
+bump the version before publishing again; crates.io versions cannot be overwritten.
+
+---
+
 ## 💡 Feature Suggestions
 
 We welcome ideas for improvements, integrations, or UX enhancements.
