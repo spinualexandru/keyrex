@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 chrono = "0.4.45"
 libfuzzer-sys = "0.4.13"
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 keyrex = { path = ".." }
 
 # Prevent this from interfering with workspaces
