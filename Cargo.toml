@@ -22,8 +22,8 @@ dirs = "7.0.0"
 fslock = "0.2.1"
 hmac = "0.13.0"
 pbkdf2 = "0.13.0"
-rand = "0.10.3"
-rpassword = "7.5.4"
+rand = "0.10.4"
+rpassword = "7.5.5"
 secrecy = { version = "0.10.3", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive", "serde_derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
@@ -32,7 +32,7 @@ shellexpand = "3.1.2"
 subtle = "2.6.1"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-toml = "1.1.8"
+toml = "1.2.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 zeroize = "1.9.1"
