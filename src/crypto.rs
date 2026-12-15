@@ -125,10 +125,16 @@ fn is_running_under_cargo_test() -> bool {
         std::env::current_exe()
             .ok()
             .map(|path| {
-                let is_in_deps_dir = path
-                    .parent()
-                    .and_then(|parent| parent.file_name())
-                    .is_some_and(|name| name == "deps");
+                // Legacy layout: target/<profile>/deps/<name>-<hash>
+                // Newer Cargo build-dir layout: target/<profile>/build/<pkg>/<hash>/out/<name>-<hash>
+                let ancestor_name = |n: usize| {
+                    path.ancestors()
+                        .nth(n)
+                        .and_then(|p| p.file_name())
+                        .and_then(|name| name.to_str())
+                };
+                let is_in_deps_dir = ancestor_name(1) == Some("deps")
+                    || (ancestor_name(1) == Some("out") && ancestor_name(4) == Some("build"));
                 let has_test_binary_hash = path
                     .file_name()
                     .and_then(|name| name.to_str())
