@@ -39,8 +39,9 @@ impl TestEnvironment {
 
         // Create the config file pointing to the test vault
         let config_content = format!(
+            // A literal TOML string, so Windows path separators are not read as escapes.
             r#"[default]
-path = "{}"
+path = '{}'
 "#,
             vault_path.display()
         );
@@ -148,8 +149,7 @@ mod tests {
         assert!(env.config_exists(), "Config file should exist");
         assert!(
             env.test_dir
-                .to_string_lossy()
-                .contains("keyrex_tests/test_env_creation"),
+                .ends_with(Path::new("keyrex_tests").join("test_env_creation")),
             "Test dir should be in keyrex_tests"
         );
 

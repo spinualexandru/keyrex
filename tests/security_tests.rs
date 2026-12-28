@@ -127,10 +127,16 @@ fn test_multiple_zeroization_safe() {
     }
 }
 
+/// The system clipboard is shared, so tests that write to it must take turns.
+#[cfg(not(target_os = "linux"))]
+static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 #[cfg(not(target_os = "linux"))] // Skip on CI environments without display
 fn test_clipboard_basic_operation() {
     use arboard::Clipboard;
+
+    let _turn = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
 
     // Try to create a clipboard instance
     let clipboard_result = Clipboard::new();
@@ -143,7 +149,7 @@ fn test_clipboard_basic_operation() {
             // Set text
             let set_result = clipboard.set_text(test_value);
 
-            if let Ok(_) = set_result {
+            if set_result.is_ok() {
                 // Get text back
                 match clipboard.get_text() {
                     Ok(retrieved) => {
@@ -168,6 +174,8 @@ fn test_clipboard_basic_operation() {
 #[cfg(not(target_os = "linux"))] // Skip on CI environments without display
 fn test_clipboard_clear() {
     use arboard::Clipboard;
+
+    let _turn = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
 
     let clipboard_result = Clipboard::new();
 

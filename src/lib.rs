@@ -11,11 +11,13 @@ pub mod commands;
 pub mod completions;
 pub mod config;
 pub mod crypto;
+pub mod generator;
 pub mod logging;
 pub mod output;
 pub mod security;
 pub mod session;
 mod storage;
+pub mod unlocked;
 pub mod vault;
 
 // Test utilities should only be available in test mode

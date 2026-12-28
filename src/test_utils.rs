@@ -14,7 +14,8 @@ static TEST_MUTEX: Mutex<()> = Mutex::new(());
 pub fn get_test_vault_path(test_name: &str) -> PathBuf {
     let mut path = std::env::temp_dir();
     path.push("keyrex_tests");
-    path.push(test_name);
+    // Test names contain `::`, which Windows does not allow in file names.
+    path.push(test_name.replace("::", "-"));
     path.push("test_vault.dat");
     path
 }

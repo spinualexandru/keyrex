@@ -146,10 +146,9 @@ fn test_vault_operations_with_config_isolation() {
 
         // Verify vault is in isolated location
         assert!(env.vault_exists());
-        assert!(env
-            .vault_path
-            .to_string_lossy()
-            .contains("keyrex_tests/vault_operations"));
+        assert!(env.vault_path.parent().is_some_and(
+            |dir| dir.ends_with(std::path::Path::new("keyrex_tests").join("vault_operations"))
+        ));
     });
 }
 

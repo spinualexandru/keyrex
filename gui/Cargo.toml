@@ -1,0 +1,75 @@
+[package]
+name = "keyrex-gui"
+version = "0.4.0"
+edition = "2024"
+description = "Desktop app for keyrex vaults."
+license = "Apache-2.0"
+repository = "https://github.com/spinualexandru/keyrex"
+# Rune is not on crates.io, so neither can this be.
+publish = false
+
+# A separate workspace, so building or installing the CLI never downloads Rune.
+[workspace]
+
+[features]
+# Rune's inspector and headless rendering, for development only. Never enable it in a build
+# that opens a real vault: it lets other programs read and drive the window.
+devtools = ["rune/devtools"]
+
+[dependencies]
+dirs = "7.0.0"
+keyrex = { path = ".." }
+secrecy = "0.10.3"
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
+toml = "1.2.3"
+
+# Rune is young and changes daily, so it is pinned to one reviewed commit. Default features
+# are off because they include the inspector.
+[dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "da9b4341d95dfff533f4285511b92c9caa18160b"
+default-features = false
+features = [
+    "accessibility",
+    "cpu-boot",
+    "desktop-shell",
+    "embedded-sans",
+    "full-runtime",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "virtual-list",
+]
+
+[dependencies.rune-kit]
+git = "https://github.com/anomalyco/rune"
+rev = "da9b4341d95dfff533f4285511b92c9caa18160b"
+default-features = false
+# The two-line rows of the entry list.
+features = ["shell-layout"]
+
+# D-Bus is how Linux reports sleep and screen locking. PNG is for the window icon.
+[target.'cfg(target_os = "linux")'.dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "da9b4341d95dfff533f4285511b92c9caa18160b"
+default-features = false
+features = ["dbus", "png", "x11"]
+
+# Puts the icon in the Windows program. Only the part that writes resources is built.
+[build-dependencies.rune-update]
+git = "https://github.com/anomalyco/rune"
+rev = "da9b4341d95dfff533f4285511b92c9caa18160b"
+default-features = false
+features = ["win-resources"]
+
+[dev-dependencies.rune]
+git = "https://github.com/anomalyco/rune"
+rev = "da9b4341d95dfff533f4285511b92c9caa18160b"
+default-features = false
+features = ["test-support"]
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

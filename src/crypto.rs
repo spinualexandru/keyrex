@@ -5,7 +5,7 @@
 //! - **Encryption**: AES-256-GCM (Authenticated Encryption)
 //! - **Key Derivation**: PBKDF2-HMAC-SHA256 with 600,000 iterations
 //! - **Password Validation**: Minimum 12 chars, complexity requirements
-//! - **Rate Limiting**: Max 5 failed attempts with exponential backoff
+//! - **Rate Limiting**: Exponential backoff after failed attempts, reported as exceeded after 5
 //! - **Memory Security**: Keys are zeroized after use
 //!
 //! Format: `base64(32-byte-salt || 12-byte-nonce || ciphertext)`
@@ -20,7 +20,7 @@ use rand::{rngs::SysRng, TryRng};
 use sha2::Sha256;
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -38,7 +38,7 @@ const TEST_PBKDF2_ROUNDS: u32 = 1_000;
 
 // Rate limiting constants
 const MAX_PASSWORD_ATTEMPTS: u32 = 5;
-const BASE_BACKOFF_SECS: u64 = 1;
+const MAX_BACKOFF_SECS: u64 = 30;
 
 /// Global password attempt counter for rate limiting
 static PASSWORD_ATTEMPTS: Mutex<u32> = Mutex::new(0);
@@ -50,6 +50,7 @@ pub enum CryptoError {
     InvalidFormat,
     MaxAttemptsExceeded,
     WeakPassword(String),
+    RandomUnavailable,
 }
 
 impl std::fmt::Display for CryptoError {
@@ -67,25 +68,63 @@ impl std::fmt::Display for CryptoError {
                 MAX_PASSWORD_ATTEMPTS
             ),
             CryptoError::WeakPassword(msg) => write!(f, "Weak password: {}", msg),
+            CryptoError::RandomUnavailable => {
+                write!(f, "The system random number generator is unavailable")
+            }
         }
     }
 }
 
 impl std::error::Error for CryptoError {}
 
+/// Delay after the given number of consecutive failures: 1s, 2s, 4s, 8s, 16s, then 30s.
+fn backoff(failures: u32) -> Duration {
+    let secs = 1u64
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(MAX_BACKOFF_SECS);
+    Duration::from_secs(secs.min(MAX_BACKOFF_SECS))
+}
+
+/// Spaces out password attempts in a program that stays open. It never sleeps: callers ask
+/// how long to wait, so they can show it and stay responsive.
+#[derive(Debug, Default)]
+pub struct UnlockThrottle {
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+impl UnlockThrottle {
+    /// Time left before another attempt is allowed. Zero means now.
+    pub fn wait(&self, now: Instant) -> Duration {
+        self.retry_at
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
+    }
+
+    pub fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(now + backoff(self.failures));
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Records a failed password attempt and applies exponential backoff
 /// Returns Err if max attempts exceeded
 fn record_failed_attempt() -> Result<(), CryptoError> {
     let mut attempts = PASSWORD_ATTEMPTS.lock().unwrap();
-    *attempts += 1;
+    *attempts = attempts.saturating_add(1);
+    let backoff_secs = backoff(*attempts).as_secs();
 
     if *attempts >= MAX_PASSWORD_ATTEMPTS {
+        // Later attempts in the same process must not become free.
+        if should_sleep_for_failed_attempts() {
+            std::thread::sleep(Duration::from_secs(backoff_secs));
+        }
         return Err(CryptoError::MaxAttemptsExceeded);
     }
 
-    // Calculate exponential backoff: 2^(attempt-1) seconds
-    // Attempt 1: 1s, Attempt 2: 2s, Attempt 3: 4s, Attempt 4: 8s
-    let backoff_secs = BASE_BACKOFF_SECS * 2u64.pow(*attempts - 1);
     let remaining = MAX_PASSWORD_ATTEMPTS - *attempts;
 
     if should_sleep_for_failed_attempts() {
@@ -119,6 +158,16 @@ pub(crate) fn pbkdf2_rounds() -> u32 {
     }
 }
 
+/// Whether a file is named like the test binaries Cargo builds: `<name>-<16 hex digits>`.
+/// A looser check would weaken key derivation for a real program such as `keyrex-gui` when
+/// it happens to run from a matching directory.
+fn has_cargo_hash(path: &std::path::Path) -> bool {
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('-'))
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn is_running_under_cargo_test() -> bool {
     static IS_TEST_BINARY: OnceLock<bool> = OnceLock::new();
     *IS_TEST_BINARY.get_or_init(|| {
@@ -135,12 +184,8 @@ fn is_running_under_cargo_test() -> bool {
                 };
                 let is_in_deps_dir = ancestor_name(1) == Some("deps")
                     || (ancestor_name(1) == Some("out") && ancestor_name(4) == Some("build"));
-                let has_test_binary_hash = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.rsplit_once('-').is_some());
 
-                is_in_deps_dir && has_test_binary_hash
+                is_in_deps_dir && has_cargo_hash(&path)
             })
             .unwrap_or(false)
     })
@@ -286,6 +331,20 @@ pub(crate) fn decrypt_with_rounds(
     password: &str,
     rounds: u32,
 ) -> Result<String, CryptoError> {
+    decrypt_unthrottled(encrypted, password, rounds).map_err(|error| match error {
+        // Record failed attempt and apply backoff on decryption failure
+        // This indicates a wrong password
+        CryptoError::DecryptionFailed => record_failed_attempt().err().unwrap_or(error),
+        other => other,
+    })
+}
+
+/// Decrypts without recording or delaying failures, for callers that use `UnlockThrottle`.
+pub(crate) fn decrypt_unthrottled(
+    encrypted: &str,
+    password: &str,
+    rounds: u32,
+) -> Result<String, CryptoError> {
     // Decode from base64
     let data = BASE64
         .decode(encrypted)
@@ -320,11 +379,6 @@ pub(crate) fn decrypt_with_rounds(
     let plaintext = cipher.decrypt(&nonce, ciphertext).map_err(|_| {
         // Zeroize key before handling the error
         key.zeroize();
-        // Record failed attempt and apply backoff on decryption failure
-        // This indicates a wrong password
-        if let Err(e) = record_failed_attempt() {
-            return e;
-        }
         CryptoError::DecryptionFailed
     })?;
 
@@ -392,6 +446,39 @@ mod tests {
 
     fn disable_password_backoff_for_test() {
         std::env::set_var("KEYREX_TEST_FAST_BACKOFF", "1");
+    }
+
+    #[test]
+    fn only_cargo_test_binaries_get_fast_key_derivation() {
+        for (name, expected) in [
+            ("keyrex-0123456789abcdef", true),
+            ("keyrex-0123456789abcdef.exe", true),
+            ("keyrex", false),
+            ("keyrex-gui", false),
+            ("keyrex-gui.exe", false),
+        ] {
+            assert_eq!(
+                has_cargo_hash(std::path::Path::new(name)),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(pbkdf2_rounds(), TEST_PBKDF2_ROUNDS);
+    }
+
+    #[test]
+    fn throttle_backs_off_up_to_a_ceiling_and_never_stops_delaying() {
+        let now = Instant::now();
+        let mut throttle = UnlockThrottle::default();
+        assert_eq!(throttle.wait(now), Duration::ZERO);
+        for expected in [1, 2, 4, 8, 16, 30, 30, 30] {
+            throttle.record_failure(now);
+            assert_eq!(throttle.wait(now), Duration::from_secs(expected));
+        }
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(MAX_BACKOFF_SECS));
+        assert_eq!(throttle.wait(now + Duration::from_secs(31)), Duration::ZERO);
+        throttle.reset();
+        assert_eq!(throttle.wait(now), Duration::ZERO);
     }
 
     #[test]

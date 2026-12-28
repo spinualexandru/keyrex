@@ -4,9 +4,12 @@
 //! - File permission validation (Unix)
 //! - Security warnings for insecure configurations
 
+#[cfg(unix)]
 use colored::Colorize;
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use tracing::warn;
 
 /// Check if a file has secure permissions (0600 on Unix)

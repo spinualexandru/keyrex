@@ -1,0 +1,585 @@
+//! Forms and questions shown over the vault.
+
+use super::hint;
+use super::widgets::{SecretField, button, error_line, labelled, outlined, text_field};
+use crate::app::{
+    Conflict, DeleteForm, Dialog, EntryForm, OpenVault, PasswordForm, PasswordTask, State, TagForm,
+    seconds,
+};
+use crate::settings::{AUTO_LOCK_MINUTES, CLEAR_CLIPBOARD_SECONDS};
+use keyrex::generator::{MAX_LENGTH, MIN_LENGTH};
+use rune::{El, Tx, col, row, text};
+use rune_kit::{
+    ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, glyphs,
+};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// What the dialog's confirming button says and does.
+struct Confirm<'a> {
+    label: &'a str,
+    variant: ButtonVariant,
+    disabled: bool,
+    press: fn(&mut State, &mut Tx),
+}
+
+pub fn dialogs(k: &Kit, state: &State, open: &OpenVault, layer: &mut Vec<El>) {
+    match &open.dialog {
+        None => {}
+        Some(Dialog::Entry(form)) => entry(k, state, form, layer),
+        Some(Dialog::Delete(form)) => delete(k, state, form, layer),
+        Some(Dialog::Tag(form)) => tag(k, state, form, layer),
+        Some(Dialog::Password(form)) => password(k, state, form, layer),
+        Some(Dialog::Preferences) => preferences(k, state, open, layer),
+        Some(Dialog::Leftovers(paths)) => leftovers(k, paths, layer),
+    }
+}
+
+fn ask(
+    k: &Kit,
+    state: &State,
+    key: &str,
+    title: &str,
+    body: El,
+    confirm: Confirm,
+    layer: &mut Vec<El>,
+) {
+    let busy = state.busy.is_some();
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .child(button(
+            k,
+            "cancel",
+            "Cancel",
+            ButtonVariant::Ghost,
+            busy,
+            |s, _| s.close_dialog(),
+        ))
+        .child(button(
+            k,
+            "confirm",
+            state.busy.unwrap_or(confirm.label),
+            confirm.variant,
+            busy || confirm.disabled,
+            confirm.press,
+        ));
+    show(k, key, title, body, footer, layer);
+}
+
+fn show(k: &Kit, key: &str, title: &str, body: El, footer: El, layer: &mut Vec<El>) {
+    rune_kit::Dialog::new(key, title)
+        .open(true)
+        .width(440.0)
+        .fit()
+        // A stray click must not throw away what was typed.
+        .click_outside(false)
+        .on_close(State::close_dialog)
+        .child(
+            col()
+                .w_full()
+                .px(16.0)
+                .pb(16.0)
+                .gap(16.0)
+                .child(body.w_full())
+                .child(footer),
+        )
+        .build(k, layer);
+}
+
+fn delete(k: &Kit, state: &State, form: &DeleteForm, layer: &mut Vec<El>) {
+    let mut body = col()
+        .gap(14.0)
+        .child(hint(
+            k,
+            format!(
+                "\"{}\" and its value will be gone for good.",
+                form.entry.key
+            ),
+        ))
+        .children(error_line(k, form.error.as_ref()));
+    if form.changed {
+        body = body.child(question(
+            k,
+            "Another program changed this entry in the meantime, so nothing was deleted. Do you want to delete the new version?",
+            row().child(choice(k, state, "delete-changed", "Delete the new version", State::delete_changed)),
+        ));
+    }
+    let confirm = Confirm {
+        label: "Delete",
+        variant: ButtonVariant::Danger,
+        disabled: form.changed,
+        press: State::delete_entry,
+    };
+    ask(
+        k,
+        state,
+        "delete-dialog",
+        "Delete entry?",
+        body,
+        confirm,
+        layer,
+    );
+}
+
+fn entry(k: &Kit, state: &State, form: &EntryForm, layer: &mut Vec<El>) {
+    let body = col()
+        .gap(14.0)
+        .child(text_field(
+            k,
+            "entry-key",
+            "Key",
+            &form.key,
+            |s| Some(&mut s.entry_form()?.key),
+            |_, tx| tx.focus("entry-value", false),
+        ))
+        .child(
+            SecretField {
+                key: "entry-value",
+                label: "Value",
+                input: &form.value,
+                find: |s| Some(&mut s.entry_form()?.value),
+                submit: State::save_entry,
+            }
+            .build(k),
+        )
+        .child(generator(k, form))
+        .child(tags(k, form))
+        .children(error_line(k, form.error.as_ref()))
+        .children(form.conflict.map(|it| conflict(k, state, it)));
+    let title = if form.original.is_some() {
+        "Edit entry"
+    } else {
+        "Add entry"
+    };
+    let confirm = Confirm {
+        label: "Save",
+        variant: ButtonVariant::Contrast,
+        disabled: form.conflict.is_some(),
+        press: State::save_entry,
+    };
+    ask(k, state, "entry-dialog", title, body, confirm, layer);
+}
+
+/// Asks what to do about another program's change. The button that ran into it is off meanwhile
+/// and the answers are elsewhere, so pressing it again cannot be one.
+fn question(k: &Kit, message: &'static str, choices: El) -> El {
+    col()
+        .key("question")
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(message)
+                .role("alert")
+                .font(k.ty.small)
+                .color(k.c.danger.fg)
+                .wrap(),
+        )
+        .child(choices.w_full().gap(8.0).flex_wrap())
+}
+
+fn choice(k: &Kit, state: &State, key: &str, label: &str, press: fn(&mut State, &mut Tx)) -> El {
+    let busy = state.busy.is_some();
+    button(k, key, label, ButtonVariant::Neutral, busy, press)
+}
+
+fn conflict(k: &Kit, state: &State, conflict: Conflict) -> El {
+    let choice = |key, label, press| choice(k, state, key, label, press);
+    let (message, choices) = match conflict {
+        Conflict::Value => (
+            "Another program changed this entry's value while you were changing it too, so nothing was saved. Which value do you want?",
+            row()
+                .child(choice("use-theirs", "Use the new value", State::use_theirs))
+                .child(choice("keep-mine", "Keep my value", State::keep_mine)),
+        ),
+        Conflict::Gone => (
+            "Another program deleted or renamed this entry, so nothing was saved. Cancel to leave it that way.",
+            row().child(choice(
+                "keep-mine",
+                "Keep mine as a new entry",
+                State::keep_mine,
+            )),
+        ),
+    };
+    question(k, message, choices)
+}
+
+fn generator(k: &Kit, form: &EntryForm) -> El {
+    let toggle = |key: &str, label: &str, on: bool, flip: fn(&mut EntryForm)| {
+        Switch::new(on)
+            .key(key)
+            .label(label)
+            .on_toggle(move |s: &mut State| {
+                if let Some(form) = s.entry_form() {
+                    flip(form);
+                }
+                s.generate();
+            })
+            .build(k)
+    };
+    if !form.generator_open {
+        return row().child(button(
+            k,
+            "generator",
+            "Generate a password",
+            ButtonVariant::GhostMuted,
+            false,
+            |s, _| {
+                if let Some(form) = s.entry_form() {
+                    form.generator_open = true;
+                }
+                s.generate();
+            },
+        ));
+    }
+    let resize = |key: &str, glyph, label: &str, by: isize| {
+        IconButton::new(glyph)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(label)
+            .on_press(move |s: &mut State| {
+                if let Some(form) = s.entry_form() {
+                    form.recipe.length = form
+                        .recipe
+                        .length
+                        .saturating_add_signed(by)
+                        .clamp(MIN_LENGTH, MAX_LENGTH);
+                }
+                s.generate();
+            })
+            .build(k)
+            .key(key.to_owned())
+    };
+    col()
+        .key("generator-options")
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(format!("{} characters", form.recipe.length))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0),
+                )
+                .child(resize("shorter", &glyphs::MINUS, "Shorter", -4))
+                .child(resize("longer", &glyphs::PLUS, "Longer", 4))
+                .child(button(
+                    k,
+                    "generate",
+                    "Generate again",
+                    ButtonVariant::Neutral,
+                    false,
+                    |s, _| s.generate(),
+                )),
+        )
+        .child(
+            row()
+                .gap(16.0)
+                .flex_wrap()
+                .child(toggle("uppercase", "A-Z", form.recipe.uppercase, |f| {
+                    f.recipe.uppercase ^= true
+                }))
+                .child(toggle("digits", "0-9", form.recipe.digits, |f| {
+                    f.recipe.digits ^= true
+                }))
+                .child(toggle("symbols", "Symbols", form.recipe.symbols, |f| {
+                    f.recipe.symbols ^= true
+                })),
+        )
+}
+
+fn tags(k: &Kit, form: &EntryForm) -> El {
+    let add = |s: &mut State, _: &mut Tx| {
+        if let Some(form) = s.entry_form() {
+            form.add_tag();
+        }
+    };
+    let field = rune_kit::TextInput::new(&form.new_tag)
+        .width(None)
+        .placeholder("Type a tag and press Enter")
+        .on_edit_opt(|s: &mut State| Some(&mut s.entry_form()?.new_tag))
+        .on_submit(add)
+        .build(k)
+        .key("new-tag")
+        .label("Add a tag");
+    let field = outlined(k, field);
+    let mut control = col().w_full().gap(8.0);
+    if !form.tags.is_empty() {
+        control = control.child(
+            row()
+                .gap(6.0)
+                .flex_wrap()
+                .children(form.tags.iter().map(|tag| {
+                    let removed = tag.clone();
+                    row()
+                        .key(format!("chip:{tag}"))
+                        .items_center()
+                        .pl(8.0)
+                        .gap(2.0)
+                        .radius(k.radius.sm)
+                        .fill(k.c.layer_02)
+                        .child(
+                            text(tag.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .max_w(300.0),
+                        )
+                        .child(
+                            IconButton::new(&glyphs::CLOSE)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .label(format!("Remove tag {tag}"))
+                                .on_press(move |s: &mut State| {
+                                    if let Some(form) = s.entry_form() {
+                                        form.tags.remove(&removed);
+                                    }
+                                })
+                                .build(k)
+                                .key("remove"),
+                        )
+                })),
+        );
+    }
+    labelled(k, "Tags", control.child(field))
+}
+
+fn tag(k: &Kit, state: &State, form: &TagForm, layer: &mut Vec<El>) {
+    let busy = state.busy.is_some();
+    let mut body = col()
+        .gap(14.0)
+        .child(text_field(
+            k,
+            "tag-name",
+            "Name",
+            &form.name,
+            |s| Some(&mut s.tag_form()?.name),
+            State::rename_tag,
+        ))
+        .child(hint(
+            k,
+            "Renaming to a tag that already exists merges the two.",
+        ))
+        .child(row().child(button(
+            k,
+            "remove-tag",
+            "Remove this tag from every entry",
+            ButtonVariant::GhostMuted,
+            busy || form.spread,
+            State::remove_tag,
+        )))
+        .children(error_line(k, form.error.as_ref()));
+    if form.spread {
+        body = body.child(question(
+            k,
+            "Another program gave this tag to more entries in the meantime, so nothing was changed. Renaming or removing it now affects those too.",
+            // On the other side than the button that is off.
+            row().justify_end().child(choice(
+                k,
+                state,
+                "remove-spread-tag",
+                "Remove it from those too",
+                State::remove_spread_tag,
+            )),
+        ));
+    }
+    let confirm = Confirm {
+        label: "Rename",
+        variant: ButtonVariant::Contrast,
+        disabled: false,
+        press: State::rename_tag,
+    };
+    ask(k, state, "tag-dialog", "Tag", body, confirm, layer);
+}
+
+fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
+    let wait = state.throttle.wait(Instant::now());
+    let (title, label, variant, explanation) = match form.task {
+        PasswordTask::Change => (
+            "Change master password",
+            "Change password",
+            ButtonVariant::Contrast,
+            "Backups and copies made before now still open with the old password.",
+        ),
+        PasswordTask::Encrypt => (
+            "Encrypt vault",
+            "Encrypt vault",
+            ButtonVariant::Contrast,
+            "Choose a master password: at least 12 characters, with upper and lower case letters, a digit, and a symbol. It cannot be recovered if you forget it. Copies of the vault made before now stay unencrypted.",
+        ),
+        PasswordTask::Remove => (
+            "Remove encryption",
+            "Remove encryption",
+            ButtonVariant::Danger,
+            "Everything in the vault will be stored as readable text. Anyone who can read the file will be able to read your secrets.",
+        ),
+    };
+    let next: fn(&mut State, &mut Tx) = if form.task == PasswordTask::Remove {
+        State::save_password
+    } else {
+        |_, tx| tx.focus("new-password", false)
+    };
+    let mut body = col().gap(14.0).child(hint(k, explanation));
+    if form.task != PasswordTask::Encrypt {
+        body = body.child(
+            SecretField {
+                key: "current-password",
+                label: "Current password",
+                input: &form.current,
+                find: |s| Some(&mut s.password_form()?.current),
+                submit: next,
+            }
+            .build(k),
+        );
+    }
+    if form.task != PasswordTask::Remove {
+        body = body
+            .child(
+                SecretField {
+                    key: "new-password",
+                    label: "New password",
+                    input: &form.new,
+                    find: |s| Some(&mut s.password_form()?.new),
+                    submit: |_, tx| tx.focus("confirm-password", false),
+                }
+                .build(k),
+            )
+            .child(
+                SecretField {
+                    key: "confirm-password",
+                    label: "Repeat it",
+                    input: &form.confirm,
+                    find: |s| Some(&mut s.password_form()?.confirm),
+                    submit: State::save_password,
+                }
+                .build(k),
+            );
+    }
+    body = body.children(error_line(k, form.error.as_ref()));
+    let waiting = format!("Try again in {} s", seconds(wait));
+    let confirm = Confirm {
+        label: if wait.is_zero() { label } else { &waiting },
+        variant,
+        disabled: false,
+        press: State::save_password,
+    };
+    ask(k, state, "password-dialog", title, body, confirm, layer);
+}
+
+fn preferences(k: &Kit, state: &State, open: &OpenVault, layer: &mut Vec<El>) {
+    let minutes = AUTO_LOCK_MINUTES.map(|n| {
+        if n == 60 {
+            "1 hour".into()
+        } else {
+            format!("{n} min")
+        }
+    });
+    let seconds = CLEAR_CLIPBOARD_SECONDS.map(|n| format!("{n} s"));
+    let auto_lock = SegmentedControl::new(
+        &minutes,
+        AUTO_LOCK_MINUTES
+            .iter()
+            .position(|n| *n == state.settings.auto_lock_minutes),
+    )
+    .key("auto-lock")
+    .label("Lock after inactivity")
+    .width(Some(408.0))
+    .on_pick(|s: &mut State, index, tx| s.set_auto_lock(AUTO_LOCK_MINUTES[index], tx))
+    .build(k);
+    let clear = SegmentedControl::new(
+        &seconds,
+        CLEAR_CLIPBOARD_SECONDS
+            .iter()
+            .position(|n| *n == state.settings.clear_clipboard_seconds),
+    )
+    .key("clear-after")
+    .label("Clear copied values after")
+    .width(Some(408.0))
+    .on_pick(|s: &mut State, index, _| s.set_clear_clipboard(CLEAR_CLIPBOARD_SECONDS[index]))
+    .build(k);
+
+    let task = |key: &str, label: &str, task| {
+        button(
+            k,
+            key,
+            label,
+            ButtonVariant::Neutral,
+            false,
+            move |s, tx| s.ask_password(task, tx),
+        )
+    };
+    let security = if open.vault.is_encrypted() {
+        row()
+            .gap(8.0)
+            .flex_wrap()
+            .child(task(
+                "change-password",
+                "Change master password",
+                PasswordTask::Change,
+            ))
+            .child(task(
+                "remove-encryption",
+                "Remove encryption",
+                PasswordTask::Remove,
+            ))
+    } else {
+        row().child(task("encrypt", "Encrypt vault", PasswordTask::Encrypt))
+    };
+    let body = col()
+        .gap(18.0)
+        .child(labelled(k, "Lock after inactivity", auto_lock))
+        .child(hint(
+            k,
+            "keyrex also locks when the computer sleeps or its screen locks.",
+        ))
+        .child(labelled(k, "Clear copied values after", clear))
+        .child(labelled(k, "Vault", security))
+        .child(hint(k, state.path.display().to_string()));
+    let footer = row().w_full().justify_end().child(button(
+        k,
+        "preferences-done",
+        "Done",
+        ButtonVariant::Contrast,
+        false,
+        |s, _| s.close_dialog(),
+    ));
+    show(k, "preferences-dialog", "Preferences", body, footer, layer);
+}
+
+fn leftovers(k: &Kit, paths: &[PathBuf], layer: &mut Vec<El>) {
+    let body = col()
+        .gap(10.0)
+        .child(hint(
+            k,
+            "The vault is encrypted, but earlier imports left these unencrypted copies beside it. Delete them once you no longer need them:",
+        ))
+        .children(paths.iter().map(|path| {
+            text(path.display().to_string())
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .selectable(true)
+                .wrap()
+        }));
+    let footer = row().w_full().justify_end().child(button(
+        k,
+        "leftovers-done",
+        "Done",
+        ButtonVariant::Contrast,
+        false,
+        |s, _| s.close_dialog(),
+    ));
+    show(
+        k,
+        "leftovers-dialog",
+        "Unencrypted copies remain",
+        body,
+        footer,
+        layer,
+    );
+}

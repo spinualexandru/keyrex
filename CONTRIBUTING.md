@@ -32,6 +32,9 @@ cargo build
 cargo test
 ```
 
+With [just](https://just.systems) installed, `just` lists shortcuts for common tasks:
+`just gui` opens the desktop app and `just check` runs the formatting, lint and test checks.
+
 ### 4. Commit and Push
 
 Use clear and descriptive commit messages:
@@ -66,6 +69,29 @@ Please ensure your code adheres to these principles:
 * Follow the [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/).
 * Write **small, modular functions** and **clear documentation comments** (`///`).
 * Avoid unnecessary abstractions — prioritize security, simplicity, and readability.
+
+---
+
+## 🖥️ Desktop App
+
+The app in `gui/` is its own Cargo workspace, so run its checks from there:
+
+```bash
+cd gui
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+To look at a screen without opening a window (`gui/src/scenes.rs` lists them all):
+
+```bash
+cargo run --features devtools -- -- --snap vault.png --settle --scene vault
+```
+
+Never open a real vault with the `devtools` feature: it lets other programs read and drive the
+window. Before moving to a newer Rune commit, read what changed in its clipboard, secret input,
+and inspector code.
 
 ---
 

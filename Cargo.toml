@@ -1,6 +1,6 @@
 [package]
 name = "keyrex"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
 description = "Secure, lightweight key-value vault for managing secrets locally using AES-256-GCM encryption."
 keywords = ["rust", "encryption", "vault", "cli", "security"]
@@ -38,7 +38,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [lib]
 name = "keyrex"

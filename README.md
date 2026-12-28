@@ -16,6 +16,7 @@ It combines robust encryption, clear operational feedback, and a polished comman
 *  **Secure Local Storage** — Secrets are stored locally in `~/.keyrex/vault.dat`, never leaving your system.
 *  **AES-256 Encryption** — Optional password-protected encryption with industry-standard algorithms.
 *  **Elegant CLI** — A clean, color-coded interface designed for usability and clarity.
+*  **Desktop App** — The same vault in a window, with auto-lock and a self-clearing clipboard. See [Desktop App](#desktop-app).
 *  **Search & Filter** — Quickly locate entries with pattern-based search.
 *  **Vault Analytics** — Track creation, update, and access timestamps.
 *  **Safety Mechanisms** — Built-in confirmation for destructive operations and duplicate prevention.
@@ -33,6 +34,14 @@ cargo install --path . --bin keyrex
 
 This installs an executable named `keyrex` into your Cargo binary directory.
 Ensure this directory is included in your system `PATH`.
+
+The desktop app is a separate program, so the CLI does not depend on it:
+
+```bash
+cargo install --path gui --locked
+```
+
+This installs `keyrex-gui`.
 
 ### From Precompiled Binaries
 Download the latest release for your platform from the Releases page. <TODO: add link>
@@ -185,6 +194,43 @@ keyrex decrypt    # Disables encryption
 
 ---
 
+## Desktop App
+
+`keyrex-gui` opens the same vault as the CLI, using the same configuration file
+(`--config <FILE>` works too). Both can be used at once: neither overwrites a change the
+other made. Where saving or deleting something would undo such a change, the app asks first.
+
+* Add, edit, rename, delete, tag, and search entries. Search covers keys and tags, not values.
+* Copy a value without showing it. It clears from the clipboard after 30 seconds, when the
+  vault locks, and when the app quits, and is kept out of clipboard history.
+* Reveal one value at a time. It hides again after 30 seconds.
+* Generate random passwords.
+* Change the master password, encrypt a vault, or remove its encryption.
+* Lock with the lock button or `Ctrl+L`, and automatically after 5 minutes without input or
+  when the computer sleeps or its screen locks.
+
+Other shortcuts: `Ctrl+F` search, `Ctrl+N` add, `Ctrl+E` edit, `Ctrl+C` copy the selected
+value, `Ctrl+,` preferences, arrow keys to move through the list. On macOS, use `⌘`.
+
+Vaults may be left unencrypted. The app then shows a small "Not encrypted" label at the bottom
+left that explains the risk and can be dismissed, once or for good.
+
+### What it does not protect against
+
+* Malicious software running under your account can read the app's memory, your keystrokes, and
+  the clipboard. No desktop app can prevent that.
+* The window asks to be left out of screenshots and screen sharing. Windows honors this, recent
+  macOS versions may not, and Linux has no such feature.
+* A copied value stays on the clipboard if the app is killed or crashes.
+
+### How it is built
+
+The app draws with [Rune](https://github.com/anomalyco/rune), pinned in `gui/Cargo.toml` to one
+exact commit because it is new and changes often. Rune's inspector, which lets other programs
+drive the window, is left out. All vault code is in the `keyrex` library, shared with the CLI.
+
+---
+
 ## Example Workflow
 
 ```bash
@@ -261,6 +307,8 @@ src/
 ├── backup.rs           # Logical backup format, restore, and merge
 ├── storage.rs          # Secure file staging and replacement
 ├── crypto.rs           # AES-256-GCM encryption implementation
+├── unlocked.rs         # An open vault for long-running programs
+├── generator.rs        # Random password generation
 ├── config.rs           # Multi-platform configuration management
 ├── security.rs         # Security validation utilities
 ├── session.rs          # Session password management
@@ -274,6 +322,14 @@ src/
     ├── security.rs     # Encrypt, Decrypt handlers
     ├── vault.rs        # Vault export/import handlers
     └── meta.rs         # Clear handler
+gui/                    # Desktop app, a separate Cargo workspace
+└── src/
+    ├── main.rs         # Window setup and arguments
+    ├── app.rs          # State, locking, and every action
+    ├── settings.rs     # Preferences (gui.toml, beside config.toml)
+    ├── view/           # What each screen shows
+    ├── scenes.rs       # Sample screens for headless rendering
+    └── tests.rs        # Tests that click and type in a window that is never shown
 ```
 
 For more details, see **CLAUDE.md**.
@@ -300,7 +356,8 @@ For more details, see **CLAUDE.md**.
 
 ## Roadmap
 
-* Random password generation
+* Random password generation in the CLI (the desktop app has it)
+* Backup import and export in the desktop app
 * Multi-vault management
 * Automatic backups and sync capabilities
 *  Biometric authentication

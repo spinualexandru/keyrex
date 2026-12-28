@@ -173,6 +173,8 @@ pub(crate) fn atomic_write(
     prefix.push(TEMP_MARKER);
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix);
+    #[cfg(not(unix))]
+    let _ = access;
     #[cfg(unix)]
     if access == Access::Shared {
         use std::os::unix::fs::PermissionsExt;

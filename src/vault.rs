@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::debug;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 thread_local! {
     static VAULT_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -57,6 +57,15 @@ pub enum VaultError {
 
     #[error("Vault was changed by another process after it was loaded; nothing was saved, so run the command again")]
     ConcurrentModification,
+
+    #[error("A vault already exists at this location")]
+    AlreadyExists,
+
+    #[error("No vault exists at this location")]
+    NotFound,
+
+    #[error("The vault password is required")]
+    PasswordRequired,
 }
 
 /// How long to wait for another keyrex process to release the vault lock.
@@ -68,7 +77,7 @@ const MAX_KEY_LENGTH: usize = 256;
 /// Maximum allowed length for a value (64KB)
 const MAX_VALUE_LENGTH: usize = 64 * 1024;
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub key: String,
     pub value: String,
@@ -76,6 +85,24 @@ pub struct Entry {
     /// Omit empty tags to preserve the integrity checksum of older vaults.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
+}
+
+/// Never prints the value, so a debug log or panic message cannot leak it.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("key", &self.key)
+            .field("value", &"[redacted]")
+            .field("tags", &self.tags)
+            .finish()
+    }
+}
+
+/// A desktop session holds entries for hours, so they must not outlive locking the vault.
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.value.zeroize();
+    }
 }
 
 impl Entry {
@@ -250,6 +277,27 @@ struct StoredEntry<'a> {
     #[serde(skip_serializing_if = "no_tags")]
     tags: &'a BTreeSet<String>,
     value: &'a str,
+}
+
+/// Serialize into one allocation of the exact size. Letting the buffer grow would free
+/// earlier copies of every secret without wiping them.
+fn to_wiped_json(value: &impl Serialize) -> Result<Zeroizing<String>, serde_json::Error> {
+    struct Counter(usize);
+    impl io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    let mut data = Vec::with_capacity(counter.0);
+    serde_json::to_writer(&mut data, value)?;
+    let json = String::from_utf8(data).expect("serde_json writes UTF-8");
+    Ok(Zeroizing::new(json))
 }
 
 fn no_tags(tags: &&BTreeSet<String>) -> bool {
@@ -443,7 +491,7 @@ impl Vault {
     }
 
     pub fn load() -> Result<Self, VaultError> {
-        let (data, accessed) = Self::read_locked()?;
+        let (data, accessed) = Self::read_locked(&Self::get_user_vault_path()?)?;
         let mut vault = match &data {
             Some(data) => Self::decode(data, None)?,
             None => Vault::new(),
@@ -456,7 +504,7 @@ impl Vault {
     }
 
     pub fn load_encrypted(password: &str) -> Result<Self, VaultError> {
-        let (data, accessed) = Self::read_locked()?;
+        let (data, accessed) = Self::read_locked(&Self::get_user_vault_path()?)?;
         let data = data
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "vault file does not exist"))?;
         let mut vault = Self::decode(&data, Some(password))?;
@@ -465,12 +513,35 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Load from an explicit path instead of the configured one, which is thread-local. A
+    /// missing file gives an empty vault. Wrong passwords are neither counted nor delayed.
+    pub(crate) fn load_at(path: &Path, password: Option<&str>) -> Result<Self, VaultError> {
+        let (data, accessed) = Self::read_locked(path)?;
+        let mut vault = match (&data, password) {
+            (None, _) => Vault::new(),
+            (Some(data), None) => Self::decode(data, None)?,
+            (Some(data), Some(password)) => Self::decode_encrypted(data, |encrypted| {
+                crypto::decrypt_unthrottled(encrypted, password, crypto::pbkdf2_rounds())
+            })?,
+        };
+        vault.merge_access_time(accessed);
+        vault
+            .origin
+            .set(Origin::of(data.as_deref().map(Vec::as_slice)));
+        Ok(vault)
+    }
+
+    /// Whether the file at `path` still holds what this vault was read from or saved as.
+    pub(crate) fn is_current_at(&self, path: &Path) -> Result<bool, VaultError> {
+        let (data, _) = Self::read_locked(path)?;
+        Ok(Origin::of(data.as_deref().map(Vec::as_slice)) == self.origin.get())
+    }
+
     /// Hold the lock only while reading; parsing and decryption happen after release.
-    fn read_locked() -> Result<(VaultBytes, Option<DateTime<Utc>>), VaultError> {
-        let path = Self::get_user_vault_path()?;
-        let _lock = Self::acquire_lock_at(&path)?;
-        let (_, data) = storage::read_through_link(&path)?;
-        Ok((data, read_access_time(&path)))
+    fn read_locked(path: &Path) -> Result<(VaultBytes, Option<DateTime<Utc>>), VaultError> {
+        let _lock = Self::acquire_lock_at(path)?;
+        let (_, data) = storage::read_through_link(path)?;
+        Ok((data, read_access_time(path)))
     }
 
     /// Adopt a newer access time recorded beside the vault.
@@ -482,38 +553,42 @@ impl Vault {
 
     /// Persist `last_accessed_at` beside the vault rather than rewriting the vault itself.
     pub fn record_access(&self) -> Result<(), VaultError> {
-        let path = Self::get_user_vault_path()?;
-        let _lock = Self::acquire_lock_at(&path)?;
-        let accessed = read_access_time(&path).map_or(self.last_accessed_at, |recorded| {
-            recorded.max(self.last_accessed_at)
-        });
+        Self::record_access_at(&Self::get_user_vault_path()?, self.last_accessed_at)
+    }
+
+    pub(crate) fn record_access_at(path: &Path, at: DateTime<Utc>) -> Result<(), VaultError> {
+        let _lock = Self::acquire_lock_at(path)?;
+        let accessed = read_access_time(path).map_or(at, |recorded| recorded.max(at));
         storage::write_bookkeeping(
-            &access_path(&path),
+            &access_path(path),
             accessed.timestamp().to_string().as_bytes(),
         )?;
         Ok(())
     }
 
     pub fn save(&self) -> Result<(), VaultError> {
-        let data = self.encode(None)?;
-        self.write(data.as_bytes())
+        self.save_at(&Self::get_user_vault_path()?, None)
     }
 
     pub fn save_encrypted(&self, password: &str) -> Result<(), VaultError> {
+        self.save_at(&Self::get_user_vault_path()?, Some(password))
+    }
+
+    /// Save to an explicit path instead of the configured one, which is thread-local.
+    pub(crate) fn save_at(&self, path: &Path, password: Option<&str>) -> Result<(), VaultError> {
         // Key derivation is slow, so it runs before taking the lock.
-        let encrypted = self.encode(Some(password))?;
-        self.write(encrypted.as_bytes())
+        let encoded = self.encode(password)?;
+        self.write(path, encoded.as_bytes())
     }
 
     /// Replace the vault file unless another process changed it after this vault was read.
-    fn write(&self, data: &[u8]) -> Result<(), VaultError> {
-        let path = Self::get_user_vault_path()?;
-        let _lock = Self::acquire_lock_at(&path)?;
+    fn write(&self, path: &Path, data: &[u8]) -> Result<(), VaultError> {
+        let _lock = Self::acquire_lock_at(path)?;
         let origin = self.origin.get();
         let target = if origin == Origin::Memory {
-            storage::resolve_link(&path)?
+            storage::resolve_link(path)?
         } else {
-            let (target, current) = storage::read_through_link(&path)?;
+            let (target, current) = storage::read_through_link(path)?;
             if Origin::of(current.as_deref().map(Vec::as_slice)) != origin {
                 return Err(VaultError::ConcurrentModification);
             }
@@ -544,7 +619,7 @@ impl Vault {
             last_accessed_at: self.last_accessed_at,
             last_updated_at: self.last_updated_at,
         };
-        let data = Zeroizing::new(serde_json::to_string(&stored)?);
+        let data = to_wiped_json(&stored)?;
         match password {
             Some(password) => Ok(Zeroizing::new(crypto::encrypt(&data, password)?)),
             None => Ok(data),
@@ -556,10 +631,7 @@ impl Vault {
     pub(crate) fn decode(data: &[u8], password: Option<&str>) -> Result<Self, VaultError> {
         match password {
             Some(password) => {
-                let encrypted =
-                    std::str::from_utf8(data).map_err(|_| crypto::CryptoError::InvalidFormat)?;
-                let plaintext = Zeroizing::new(crypto::decrypt(encrypted, password)?);
-                Ok(serde_json::from_str(&plaintext)?)
+                Self::decode_encrypted(data, |encrypted| crypto::decrypt(encrypted, password))
             }
             None => {
                 let vault: Self = serde_json::from_slice(data)?;
@@ -568,6 +640,16 @@ impl Vault {
                 Ok(vault)
             }
         }
+    }
+
+    fn decode_encrypted(
+        data: &[u8],
+        decrypt: impl FnOnce(&str) -> Result<String, crypto::CryptoError>,
+    ) -> Result<Self, VaultError> {
+        let encrypted =
+            std::str::from_utf8(data).map_err(|_| crypto::CryptoError::InvalidFormat)?;
+        let plaintext = Zeroizing::new(decrypt(encrypted)?);
+        Ok(serde_json::from_str(&plaintext)?)
     }
 
     /// Names the offending entry, so it can be fixed with `update`, `tag`, or `remove`.
@@ -587,9 +669,13 @@ impl Vault {
     }
 
     pub fn is_encrypted() -> Result<bool, VaultError> {
-        let path = Self::get_user_vault_path()?;
-        let (_, data) = storage::read_through_link(&path)?;
-        Ok(data.is_some_and(|data| is_encrypted_data(&data)))
+        Ok(Self::is_encrypted_at(&Self::get_user_vault_path()?)?.unwrap_or(false))
+    }
+
+    /// `None` when no vault file exists at `path`.
+    pub(crate) fn is_encrypted_at(path: &Path) -> Result<Option<bool>, VaultError> {
+        let (_, data) = storage::read_through_link(path)?;
+        Ok(data.map(|data| is_encrypted_data(&data)))
     }
 
     pub fn add_entry(&mut self, key: String, value: String) -> Result<(), VaultError> {
@@ -604,6 +690,42 @@ impl Vault {
         };
         entry.validate()?;
         self.entries.insert(key, entry);
+        self.last_updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// Add an entry with its tags. Unlike `add_entry`, an existing key is an error.
+    pub fn insert_entry(&mut self, entry: Entry) -> Result<(), VaultError> {
+        entry.validate()?;
+        if self.entries.contains_key(&entry.key) {
+            return Err(VaultError::InvalidInput(format!(
+                "Entry '{}' already exists",
+                entry.key
+            )));
+        }
+        self.entries.insert(entry.key.clone(), entry);
+        self.last_updated_at = Utc::now();
+        Ok(())
+    }
+
+    /// Replace the entry stored under `key`, renaming it if `entry` has another key.
+    /// Nothing changes unless the whole edit is valid.
+    pub fn replace_entry(&mut self, key: &str, entry: Entry) -> Result<(), VaultError> {
+        entry.validate()?;
+        if !self.entries.contains_key(key) {
+            return Err(VaultError::InvalidInput(format!(
+                "Entry with key '{}' not found",
+                key
+            )));
+        }
+        if entry.key != key && self.entries.contains_key(&entry.key) {
+            return Err(VaultError::InvalidInput(format!(
+                "Entry '{}' already exists",
+                entry.key
+            )));
+        }
+        self.entries.remove(key);
+        self.entries.insert(entry.key.clone(), entry);
         self.last_updated_at = Utc::now();
         Ok(())
     }
@@ -649,6 +771,7 @@ impl Vault {
             };
             temp_entry.validate()?;
 
+            entry.value.zeroize();
             entry.value = value;
             self.last_updated_at = Utc::now();
             Ok(())
@@ -768,6 +891,63 @@ impl Default for Vault {
 mod tests {
     use super::*;
     use crate::test_utils::TestVault;
+
+    fn entry(key: &str, value: &str, tags: &[&str]) -> Entry {
+        Entry {
+            key: key.into(),
+            value: value.into(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn debug_output_never_contains_values() {
+        let mut vault = Vault::new();
+        vault
+            .insert_entry(entry("token", "hunter2", &["work"]))
+            .unwrap();
+        let printed = format!("{vault:?}");
+        assert!(printed.contains("token") && printed.contains("work"));
+        assert!(!printed.contains("hunter2"));
+    }
+
+    #[test]
+    fn insert_entry_keeps_tags_and_refuses_duplicates() {
+        let mut vault = Vault::new();
+        vault.insert_entry(entry("a", "1", &["x", "y"])).unwrap();
+        assert!(vault.insert_entry(entry("a", "2", &[])).is_err());
+        assert!(vault.insert_entry(entry("", "2", &[])).is_err());
+        assert_eq!(vault.entries["a"], entry("a", "1", &["x", "y"]));
+    }
+
+    #[test]
+    fn replace_entry_edits_and_renames_in_one_step() {
+        let mut vault = Vault::new();
+        vault.insert_entry(entry("a", "1", &["x"])).unwrap();
+        vault.insert_entry(entry("b", "2", &[])).unwrap();
+        vault
+            .replace_entry("a", entry("renamed", "3", &["y"]))
+            .unwrap();
+        assert!(!vault.entries.contains_key("a"));
+        assert_eq!(vault.entries["renamed"], entry("renamed", "3", &["y"]));
+        vault
+            .replace_entry("renamed", entry("renamed", "4", &[]))
+            .unwrap();
+
+        // Taken names, invalid values, and missing entries change nothing.
+        assert!(vault
+            .replace_entry("renamed", entry("b", "5", &[]))
+            .is_err());
+        assert!(vault
+            .replace_entry("renamed", entry("renamed", "", &[]))
+            .is_err());
+        assert!(vault
+            .replace_entry("missing", entry("new", "6", &[]))
+            .is_err());
+        assert_eq!(vault.entry_count(), 2);
+        assert_eq!(vault.entries["renamed"].value, "4");
+        assert_eq!(vault.entries["b"].value, "2");
+    }
 
     // Entry validation tests
     #[test]
