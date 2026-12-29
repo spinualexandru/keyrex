@@ -72,6 +72,64 @@ Please ensure your code adheres to these principles:
 
 ---
 
+## 🧭 Roadmap
+
+* Random password generation in the CLI (the desktop app has it)
+* Backup import and export in the desktop app
+* Multi-vault management
+* Automatic backups and sync capabilities
+* Biometric authentication
+* GPG integration for hybrid encryption
+* Cloud sync support (e.g., Dropbox, Google Drive)
+* Sync Manager integration (e.g., Bitwarden, 1Password)
+* **Cross-Platform Testing** — Full CI test coverage for macOS and Windows (currently limited to Ubuntu to minimize CI usage)
+* **Windows Support** — Complete Windows platform support with comprehensive testing
+* **macOS Testing** — Expanded macOS test coverage in CI pipeline
+
+---
+
+## 🗂️ Project Structure
+
+```
+src/
+├── main.rs             # Application entry point with structured logging
+├── cli.rs              # CLI argument definitions
+├── vault.rs            # Data model and persistence layer
+├── backup.rs           # Logical backup format, restore, and merge
+├── storage.rs          # Secure file staging and replacement
+├── crypto.rs           # AES-256-GCM encryption implementation
+├── unlocked.rs         # An open vault for long-running programs
+├── generator.rs        # Random password generation
+├── otp.rs              # Two-factor setup keys and codes
+├── qr.rs               # Reading setup keys from QR codes in pictures
+├── camera.rs           # Watching a camera for a QR code
+├── viewfinder.rs       # Showing the camera's picture in the terminal
+├── config.rs           # Multi-platform configuration management
+├── security.rs         # Security validation utilities
+├── session.rs          # Session password management
+├── output.rs           # Terminal output utilities
+├── logging.rs          # Structured logging with tracing
+├── completions.rs      # Shell completion generation
+└── commands/           # Command handlers
+    ├── mod.rs          # Command router
+    ├── crud.rs         # Add, Get, Update, Remove handlers
+    ├── query.rs        # List, Search, Info, Keys handlers
+    ├── otp.rs          # Two-factor code handlers
+    ├── security.rs     # Encrypt, Decrypt handlers
+    ├── vault.rs        # Vault export/import handlers
+    └── meta.rs         # Clear handler
+gui/                    # Desktop app, a separate Cargo workspace
+└── src/
+    ├── main.rs         # Window setup and arguments
+    ├── app.rs          # State, locking, and every action
+    ├── settings.rs     # Preferences (gui.toml, beside config.toml)
+    ├── view/           # What each screen shows
+    ├── scenes.rs       # Sample screens for headless rendering
+    └── tests.rs        # Tests that click and type in a window that is never shown
+```
+
+---
+
 ## 🖥️ Desktop App
 
 The app in `gui/` is its own Cargo workspace, so run its checks from there:
@@ -88,6 +146,10 @@ To look at a screen without opening a window (`gui/src/scenes.rs` lists them all
 ```bash
 cargo run --features devtools -- -- --snap vault.png --settle --scene vault
 ```
+
+The app draws with [Rune](https://github.com/anomalyco/rune), pinned in `gui/Cargo.toml` to one exact
+commit because it is new and changes often. All vault code is in the `keyrex` library, shared with
+the CLI.
 
 Never open a real vault with the `devtools` feature: it lets other programs read and drive the
 window. Before moving to a newer Rune commit, read what changed in its clipboard, secret input,
@@ -170,7 +232,7 @@ Before suggesting a new feature, check existing issues to avoid duplicates.
 By contributing to KeyRex, you agree that your contributions are licensed under the same terms as the project:
 
 > **Apache License 2.0**
-> See the full license in [`LICENSE`](./LICENSE).
+> See the full license in [`LICENSE`](./LICENSE.md).
 
 ---
 
@@ -183,7 +245,7 @@ By contributing to KeyRex, you agree that your contributions are licensed under 
   * `src/vault.rs` handles storage and serialization
   * `src/cli.rs` defines the command-line interface
 * **Testing crypto**: never use hardcoded salts or keys; always rely on generated randomness.
-* **Documentation**: Update `README.md` or `ENCRYPTION.md` if your change affects the CLI or encryption logic.
+* **Documentation**: Update `README.md`, `docs/REFERENCE.md` or `ENCRYPTION.md` if your change affects them. Keep the README short and put details in the reference.
 
 ---
 

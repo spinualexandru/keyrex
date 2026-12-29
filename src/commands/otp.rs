@@ -116,7 +116,7 @@ impl From<OtpSource> for Option<Source> {
 }
 
 /// Let the user pick. `None` if they would rather not.
-fn choose_source(key: &str) -> io::Result<Option<Source>> {
+fn choose_source(key: &str, offer_camera: bool) -> io::Result<Option<Source>> {
     if !viewfinder::is_available() {
         return Ok(Some(Source::Prompt));
     }
@@ -128,7 +128,7 @@ fn choose_source(key: &str) -> io::Result<Option<Source>> {
         ("Read a copied screenshot", Source::Clipboard),
         ("Type or paste the setup key", Source::Prompt),
     ];
-    if !camera::list().is_empty() {
+    if offer_camera && !camera::list().is_empty() {
         let label = "Scan the QR code with the camera";
         choices.insert(0, (label, Source::Camera(None)));
     }
@@ -257,20 +257,33 @@ fn add(
         )
         .into());
     }
-    let source = match source.into() {
-        Some(source) => source,
-        None => match choose_source(key)? {
+    let mut given: Option<Source> = source.into();
+    let has_menu = given.is_none();
+    let mut offer_camera = true;
+    let (otp, leftover) = loop {
+        let source = match given.take() {
             Some(source) => source,
-            None => return Ok(false),
-        },
-    };
-    let leftover = match &source {
-        Source::Picture(path) if path != Path::new("-") => Some("picture file"),
-        Source::Clipboard => Some("copied screenshot"),
-        _ => None,
-    };
-    let Some(otp) = read_setup_key(source, preview)? else {
-        return Ok(false);
+            None => match choose_source(key, offer_camera)? {
+                Some(source) => source,
+                None => return Ok(false),
+            },
+        };
+        let is_camera = matches!(source, Source::Camera(_));
+        let leftover = match &source {
+            Source::Picture(path) if path != Path::new("-") => Some("picture file"),
+            Source::Clipboard => Some("copied screenshot"),
+            _ => None,
+        };
+        match read_setup_key(source, preview) {
+            Ok(Some(otp)) => break (otp, leftover),
+            Ok(None) => return Ok(false),
+            // The other ways need no camera, nor permission to use one.
+            Err(error) if is_camera && has_menu => {
+                eprintln!("{}", format!("⚠ {error}.").yellow());
+                offer_camera = false;
+            }
+            Err(error) => return Err(error),
+        }
     };
     // Without a working clock the codes would be useless, so find out before saving.
     let code = otp.code_at(SystemTime::now())?;
