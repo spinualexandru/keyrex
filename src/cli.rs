@@ -57,12 +57,7 @@ pub enum Command {
 
     #[command(about = "List all entries in KeyRex")]
     List {
-        #[arg(
-            short,
-            long,
-            help = "Show values (default: keys only)",
-            default_value = "true"
-        )]
+        #[arg(short, long, help = "Show values (default: keys only)")]
         values: bool,
         #[arg(short, long, help = "Sort entries alphabetically")]
         sort: bool,
@@ -501,7 +496,7 @@ mod tests {
         let cli = parse_cli(&["list"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default is true
+                assert!(!values, "secrets are only listed on request");
                 assert!(!sort);
             }
             _ => panic!("Expected List command"),
@@ -509,12 +504,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_list_command_no_values() {
-        // List defaults to values=true, this test verifies default behavior
-        let cli = parse_cli(&["list"]).unwrap();
+    fn test_parse_list_command_with_values() {
+        let cli = parse_cli(&["list", "--values"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default is true
+                assert!(values);
                 assert!(!sort);
             }
             _ => panic!("Expected List command"),
@@ -526,7 +520,7 @@ mod tests {
         let cli = parse_cli(&["list", "--sort"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values);
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command with sort"),
@@ -538,7 +532,7 @@ mod tests {
         let cli = parse_cli(&["list", "-s"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values);
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command with sort"),
@@ -797,7 +791,7 @@ mod tests {
         let cli = parse_cli(&["list", "--sort"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command"),

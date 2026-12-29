@@ -40,6 +40,10 @@ pub enum ConfigError {
 
     #[error("Invalid path in config: {0}")]
     InvalidPath(String),
+
+    /// Falling back to the default vault would run the command on a vault nobody named.
+    #[error("{} does not say where the vault is; add a path under [default]", .0.display())]
+    MissingPath(PathBuf),
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,14 +68,18 @@ impl Config {
         // Try explicit config path first (highest priority)
         if let Some(config_path) = explicit_config_path {
             debug!(path = %config_path.display(), "Loading config from explicit path");
-            return Self::load_from_file(&config_path);
+            return Self::load_from_file(&config_path)?
+                .ok_or(ConfigError::MissingPath(config_path));
         }
 
         // Try platform-specific config location
         if let Ok(config_path) = Self::get_config_file_path() {
             if config_path.exists() {
                 debug!(path = %config_path.display(), "Loading config from platform default location");
-                return Self::load_from_file(&config_path);
+                if let Some(vault_path) = Self::load_from_file(&config_path)? {
+                    return Ok(vault_path);
+                }
+                debug!("Config file does not specify a vault path");
             } else {
                 debug!(path = %config_path.display(), "Config file not found at platform location");
             }
@@ -94,8 +102,8 @@ impl Config {
         Ok(config_dir)
     }
 
-    /// Load and parse configuration from a file
-    fn load_from_file(path: &PathBuf) -> Result<PathBuf, ConfigError> {
+    /// Load and parse configuration from a file. `None` if it does not name a vault.
+    fn load_from_file(path: &PathBuf) -> Result<Option<PathBuf>, ConfigError> {
         let contents = fs::read_to_string(path)?;
         let config: Config = toml::from_str(&contents)?;
 
@@ -106,10 +114,9 @@ impl Config {
             let expanded_path = Self::expand_path(&vault_path)?;
             debug!(expanded_path = %expanded_path.display(), "Expanded vault path");
 
-            Ok(expanded_path)
+            Ok(Some(expanded_path))
         } else {
-            warn!("Config file exists but no path specified, using default");
-            Self::get_default_vault_path()
+            Ok(None)
         }
     }
 
@@ -141,6 +148,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It used to open the default vault, with only a warning in the log.
+    #[test]
+    fn a_named_config_file_must_name_a_vault() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.toml");
+        for contents in ["", "vault_path = 'x'"] {
+            fs::write(&file, contents).unwrap();
+            assert!(matches!(
+                Config::load(Some(file.clone())),
+                Err(ConfigError::MissingPath(path)) if path == file
+            ));
+        }
+        fs::write(&file, "[default]\npath = '/tmp/x.dat'").unwrap();
+        assert_eq!(
+            Config::load(Some(file)).unwrap(),
+            PathBuf::from("/tmp/x.dat")
+        );
+    }
 
     #[test]
     fn test_default_path_is_valid() {

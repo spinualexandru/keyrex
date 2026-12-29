@@ -16,7 +16,8 @@ fn main() {
 
     debug!("Starting KeyRex");
     let cli = Cli::parse();
-    debug!(?cli, "Parsed CLI arguments");
+    // Never log the arguments themselves: `add` and `update` take secrets.
+    debug!(config = ?cli.config, "Parsed CLI arguments");
 
     if let Command::Completions { command } = &cli.command {
         let command = *command;
