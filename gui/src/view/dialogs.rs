@@ -3,13 +3,13 @@
 use super::hint;
 use super::widgets::{SecretField, button, error_line, labelled, outlined, text_field};
 use crate::app::{
-    Conflict, DeleteForm, Dialog, EntryForm, OpenVault, PasswordForm, PasswordTask, State, TagForm,
-    seconds,
+    CameraView, Conflict, DeleteForm, Dialog, EntryForm, OpenVault, PICTURE_TYPES, PasswordForm,
+    PasswordTask, State, TagForm, seconds,
 };
 use crate::settings::{AUTO_LOCK_MINUTES, CLEAR_CLIPBOARD_SECONDS};
 use keyrex::config::UnencryptedOtp;
 use keyrex::generator::{MAX_LENGTH, MIN_LENGTH};
-use rune::{El, Tx, col, row, text};
+use rune::{El, SurfaceFit, Tx, col, el, row, text};
 use rune_kit::{
     ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, glyphs,
 };
@@ -149,11 +149,12 @@ fn entry(k: &Kit, state: &State, form: &EntryForm, layer: &mut Vec<El>) {
                 input: &form.value,
                 find: |s| Some(&mut s.entry_form()?.value),
                 submit: State::save_entry,
+                paste: None,
             }
             .build(k),
         )
         .child(generator(k, form))
-        .child(two_factor(k, form))
+        .child(two_factor(k, form, state.busy.is_some()))
         .child(tags(k, form));
     let messages = [
         error_line(k, form.error.as_ref()),
@@ -250,7 +251,7 @@ fn otp_question(k: &Kit, state: &State) -> El {
 }
 
 /// Setting up, replacing, or removing two-factor codes. A saved setup key is never shown.
-fn two_factor(k: &Kit, form: &EntryForm) -> El {
+fn two_factor(k: &Kit, form: &EntryForm, busy: bool) -> El {
     let press = |key: &str, label: &str, change: fn(&mut EntryForm)| {
         button(
             k,
@@ -271,53 +272,35 @@ fn two_factor(k: &Kit, form: &EntryForm) -> El {
     };
     let had = form.original.as_ref().is_some_and(|it| it.otp.is_some());
     if form.otp_open {
-        let status = if form.otp_input.is_empty() {
-            hint(
-                k,
-                "Paste the setup key or otpauth:// link that the site shows next to its QR code.",
-            )
+        let cancel = press("otp-cancel", "Do not change the codes", |form| {
+            form.set_otp(form.otp.clone());
+        });
+        return if let Some(camera) = &form.camera {
+            camera_view(k, camera)
+        } else if let Some(scanned) = &form.otp_scanned {
+            let advice = scanned.from_picture.then(|| {
+                hint(
+                    k,
+                    "Delete the picture when you are done: anyone who finds it can generate your codes.",
+                )
+            });
+            let content = col()
+                .w_full()
+                .gap(6.0)
+                .child(hint(k, "The QR code was read."))
+                .child(code_preview(k, form))
+                .children(advice)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(press("otp-again", "Use another", EntryForm::open_otp))
+                        .child(cancel),
+                );
+            labelled(k, "Two-factor codes", content)
         } else {
-            match form
-                .chosen_otp()
-                .map(|otp| otp.map(|otp| otp.code_at(SystemTime::now())))
-            {
-                Ok(Some(Ok(code))) => row()
-                    .key("otp-preview")
-                    .gap(6.0)
-                    .items_center()
-                    .flex_wrap()
-                    .child(hint(k, "Enter this code on the site to finish:"))
-                    .child(
-                        text(code.grouped().to_string())
-                            .secure()
-                            .revealed(true)
-                            .font(k.ty.mono)
-                            .color(k.c.text_base),
-                    )
-                    .child(hint(k, format!("({} s)", code.seconds_left))),
-                Ok(Some(Err(error))) | Err(error) => hint(k, format!("{error}.")),
-                Ok(None) => hint(k, ""),
-            }
+            otp_entry(k, form, busy, cancel)
         };
-        return col()
-            .w_full()
-            .gap(6.0)
-            .child(
-                SecretField {
-                    key: "otp-key",
-                    label: "Two-factor setup key",
-                    input: &form.otp_input,
-                    find: |s| Some(&mut s.entry_form()?.otp_input),
-                    submit: State::save_entry,
-                }
-                .build(k),
-            )
-            .child(status)
-            .child(
-                row().child(press("otp-cancel", "Do not change the codes", |form| {
-                    form.set_otp(form.otp.clone());
-                })),
-            );
     }
     if form.otp.is_some() {
         return labelled(
@@ -328,7 +311,7 @@ fn two_factor(k: &Kit, form: &EntryForm) -> El {
                 .items_center()
                 .flex_wrap()
                 .child(hint(k, "This entry has codes."))
-                .child(press("otp-replace", "Replace", |form| form.otp_open = true))
+                .child(press("otp-replace", "Replace", EntryForm::open_otp))
                 .child(press("otp-remove", "Remove", |form| form.set_otp(None))),
         );
     }
@@ -349,9 +332,123 @@ fn two_factor(k: &Kit, form: &EntryForm) -> El {
                 }))),
         );
     }
-    row().child(press("otp-setup", "Set up two-factor codes", |form| {
-        form.otp_open = true;
-    }))
+    row().child(press(
+        "otp-setup",
+        "Set up two-factor codes",
+        EntryForm::open_otp,
+    ))
+}
+
+/// The ways to enter a setup key: typed or pasted, or read from a QR code.
+fn otp_entry(k: &Kit, form: &EntryForm, busy: bool, cancel: El) -> El {
+    let source = |key, label, press: fn(&mut State, &mut Tx)| {
+        button(k, key, label, ButtonVariant::Neutral, busy, press)
+    };
+    let status = if form.otp_input.is_empty() {
+        hint(
+            k,
+            "Scan the QR code the site shows, use a picture of it, or paste the setup key or otpauth:// link next to it. You can also drop a picture here.",
+        )
+    } else {
+        code_preview(k, form)
+    };
+    col()
+        .key("otp-entry")
+        .w_full()
+        .gap(8.0)
+        .on_drop_files(|s: &mut State, paths, tx| s.drop_pictures(paths, tx))
+        .accepts_extensions(&PICTURE_TYPES)
+        .child(
+            SecretField {
+                key: "otp-key",
+                label: "Two-factor setup key",
+                input: &form.otp_input,
+                find: |s| Some(&mut s.entry_form()?.otp_input),
+                submit: State::save_entry,
+                paste: Some(State::paste_content),
+            }
+            .build(k),
+        )
+        .child(status)
+        .child(
+            row()
+                .gap(6.0)
+                .flex_wrap()
+                .child(source("otp-camera", "Use the camera", State::scan))
+                .child(source(
+                    "otp-picture",
+                    "Choose a picture",
+                    State::choose_picture,
+                ))
+                .child(source("otp-paste", "Paste a picture", State::paste_picture)),
+        )
+        .child(row().child(cancel))
+}
+
+/// The code the entered setup key makes right now, or what is wrong with the key.
+fn code_preview(k: &Kit, form: &EntryForm) -> El {
+    match form
+        .chosen_otp()
+        .map(|otp| otp.map(|otp| otp.code_at(SystemTime::now())))
+    {
+        Ok(Some(Ok(code))) => row()
+            .key("otp-preview")
+            .gap(6.0)
+            .items_center()
+            .flex_wrap()
+            .child(hint(k, "Enter this code on the site to finish:"))
+            .child(
+                text(code.grouped().to_string())
+                    .secure()
+                    .revealed(true)
+                    .font(k.ty.mono)
+                    .color(k.c.text_base),
+            )
+            .child(hint(k, format!("({} s)", code.seconds_left))),
+        Ok(Some(Err(error))) | Err(error) => hint(k, format!("{error}.")),
+        Ok(None) => hint(k, ""),
+    }
+}
+
+fn camera_view(k: &Kit, camera: &CameraView) -> El {
+    let status = match &camera.problem {
+        _ if camera.found => "Found the QR code.",
+        Some(problem) => problem,
+        None if camera.started => "Hold the QR code near the marks.",
+        None => "Starting the camera…",
+    };
+    let switch = |key, label, press: fn(&mut State, &mut Tx)| {
+        button(k, key, label, ButtonVariant::Neutral, false, press)
+    };
+    let mut buttons =
+        row()
+            .gap(6.0)
+            .flex_wrap()
+            .child(switch("camera-stop", "Turn off the camera", |s, tx| {
+                if let Some(form) = s.entry_form() {
+                    form.open_otp();
+                    tx.focus_when_shown("otp-key", false);
+                }
+            }));
+    if camera.has_alternative() {
+        buttons = buttons.child(switch("camera-next", "Use another camera", State::scan));
+    }
+    let picture = el()
+        .key("camera")
+        .label("What the camera sees")
+        .w_full()
+        .h(230.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .pixels_fit(&camera.pixels, SurfaceFit::Fit);
+    let content = col()
+        .w_full()
+        .gap(8.0)
+        // Above the picture, which may not fit in a small window.
+        .child(hint(k, status).role("status"))
+        .child(picture)
+        .child(buttons);
+    labelled(k, "Two-factor codes", content)
 }
 
 fn generator(k: &Kit, form: &EntryForm) -> El {
@@ -591,6 +688,7 @@ fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
                 input: &form.current,
                 find: |s| Some(&mut s.password_form()?.current),
                 submit: next,
+                paste: None,
             }
             .build(k),
         );
@@ -604,6 +702,7 @@ fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
                     input: &form.new,
                     find: |s| Some(&mut s.password_form()?.new),
                     submit: |_, tx| tx.focus("confirm-password", false),
+                    paste: None,
                 }
                 .build(k),
             )
@@ -614,6 +713,7 @@ fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
                     input: &form.confirm,
                     find: |s| Some(&mut s.password_form()?.confirm),
                     submit: State::save_password,
+                    paste: None,
                 }
                 .build(k),
             );

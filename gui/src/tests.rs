@@ -2,11 +2,16 @@
 //! out but never shown, against real vault files in a temporary directory. Its clipboard is
 //! in memory.
 
-use crate::app::{Activity, Conflict, Copied, Deadline, Dialog, FindVault, Moment, Screen, State};
+use crate::app::{
+    Activity, Cameras, Conflict, Copied, Deadline, Dialog, FindVault, Moment, OnScanEvent, Screen,
+    State,
+};
 use crate::settings::Settings;
 use crate::{Arguments, config_file, files, hooks, parse, spec};
+use keyrex::camera::{CameraError, CameraInfo, Frame, ScanEvent};
 use keyrex::config::{Config, UnencryptedOtp};
 use keyrex::otp::Otp;
+use keyrex::qr::QrError;
 use keyrex::unlocked::{UnlockedVault, VaultStatus};
 use keyrex::vault::{Entry, Vault, VaultError};
 use rune::clipboard::{self, MemoryClipboard};
@@ -16,6 +21,7 @@ use rune::{
 };
 use secrecy::SecretString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const PASSWORD: &str = "Correct-Horse-9";
@@ -1605,4 +1611,287 @@ fn arrow_keys_move_through_the_entry_list() {
     window.click(&keys[0]);
     window.press(Key::Down);
     assert!(window.state().open().unwrap().revealed_until.is_none());
+}
+
+/// A QR code for `SETUP_KEY`.
+const SETUP_PICTURE: &[u8] = include_bytes!("../../tests/fixtures/setup-code.png");
+
+impl Window {
+    /// The entry form of "github", asking for a setup key.
+    fn entering_a_key(mut self) -> Self {
+        self.runtime.click("github");
+        self.settle();
+        self.click("edit");
+        self.click("otp-setup");
+        self
+    }
+
+    fn picture(&self, name: &str, contents: &[u8]) -> PathBuf {
+        let path = self.directory.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn drop_on_form(&mut self, paths: Vec<PathBuf>) {
+        let ([x, y, width, height], _) = self.runtime.presented("otp-entry").unwrap();
+        let middle = (x + width / 2.0, y + height / 2.0);
+        self.runtime.drop_files(paths, Some(middle));
+        self.settle();
+    }
+
+    fn copy_picture(&self) {
+        let image = clipboard::ClipboardImage::from_png(SETUP_PICTURE).unwrap();
+        self.clipboard
+            .set_content(rune::ClipboardContent::default().with_image(image));
+    }
+
+    fn assert_scanned_and_save(&mut self) {
+        assert_eq!(self.form_error(), "");
+        assert!(self.shows("otp-preview") && !self.shows("otp-key"));
+        assert!(!self.accessible_text().contains(SETUP_KEY));
+        self.click("confirm");
+        assert_eq!(self.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+    }
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_chosen_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.click("otp-picture");
+    let (_, options) = window.runtime.file_dialog().unwrap();
+    assert!(!options.add_to_recent);
+    window.runtime.resolve_file_dialog(None).unwrap();
+    window.settle();
+    assert!(window.shows("otp-key"));
+
+    window.click("otp-picture");
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.runtime.resolve_file_dialog(Some(picture)).unwrap();
+    window.settle();
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_picture_chosen_too_late_is_ignored() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.click("otp-picture");
+    window.state().close_dialog();
+    window.settle();
+    window.click("wifi");
+    window.click("edit");
+    window.click("otp-setup");
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.runtime.resolve_file_dialog(Some(picture)).unwrap();
+    window.settle();
+    assert!(window.shows("otp-key") && !window.shows("otp-preview"));
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_dropped_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    let junk = window.picture("junk.png", b"not a picture");
+    window.drop_on_form(vec![junk.clone()]);
+    assert!(window.form_error().contains("not a PNG"));
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.drop_on_form(vec![junk, picture.clone()]);
+    assert!(window.form_error().contains("one picture"));
+    window.drop_on_form(vec![picture]);
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_copied_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.clipboard.set_text("just text");
+    window.click("otp-paste");
+    assert!(window.form_error().contains("no picture"));
+    window.copy_picture();
+    window.click("otp-paste");
+    window.assert_scanned_and_save();
+
+    // Pasting it into the field works as well, and so does a file copied in a file manager.
+    let mut window = Window::unlocked().entering_a_key();
+    window.copy_picture();
+    window.click("otp-key");
+    window.press(Key::Command('v'));
+    window.assert_scanned_and_save();
+
+    let mut window = Window::unlocked().entering_a_key();
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window
+        .clipboard
+        .set_content(rune::ClipboardContent::default().with_files([picture]));
+    window.click("otp-paste");
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_scanned_key_can_be_taken_back() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.copy_picture();
+    window.click("otp-paste");
+    window.click("otp-again");
+    assert!(window.shows("otp-key") && !window.shows("otp-preview"));
+    window.click("otp-paste");
+    window.click("otp-cancel");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), None);
+}
+
+/// Cameras that send what the test tells them to.
+#[derive(Clone, Default)]
+struct FakeCamera {
+    on_event: Arc<Mutex<Option<OnScanEvent>>>,
+    /// The one that is on.
+    on: Arc<Mutex<Option<String>>>,
+}
+
+struct TurnsOff(FakeCamera, String);
+
+impl Drop for TurnsOff {
+    fn drop(&mut self) {
+        // Another one may have been turned on since.
+        self.0.on.lock().unwrap().take_if(|on| *on == self.1);
+    }
+}
+
+impl FakeCamera {
+    fn cameras(&self, names: &'static [&str]) -> Cameras {
+        let fake = self.clone();
+        Cameras {
+            list: Box::new(|| {
+                let camera = |name: &&str| CameraInfo {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                };
+                names.iter().map(camera).collect()
+            }),
+            start: Box::new(move |id, on_event| {
+                *fake.on_event.lock().unwrap() = Some(on_event);
+                *fake.on.lock().unwrap() = Some(id.clone());
+                Ok(Box::new(TurnsOff(fake.clone(), id)))
+            }),
+        }
+    }
+
+    fn send(&self, event: ScanEvent) {
+        self.on_event.lock().unwrap().as_mut().unwrap()(event);
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.lock().unwrap().is_some()
+    }
+}
+
+fn scanning(names: &'static [&str]) -> (Window, FakeCamera) {
+    let fake = FakeCamera::default();
+    // Events come from another thread, as in the real app.
+    let mut window = Window::unlocked_threaded();
+    window.state().set_cameras(fake.cameras(names));
+    let mut window = window.entering_a_key();
+    window.click("otp-camera");
+    (window, fake)
+}
+
+fn frame() -> ScanEvent {
+    let (width, height) = (64, 36);
+    ScanEvent::Frame(Frame {
+        width,
+        height,
+        rgb: vec![90; width * height * 3].into(),
+    })
+}
+
+fn camera_problem(state: &mut State) -> Option<String> {
+    let form = state.entry_form().unwrap();
+    form.camera.as_ref().unwrap().problem.clone()
+}
+
+#[test]
+fn a_setup_key_is_scanned_with_the_camera() {
+    let (mut window, fake) = scanning(&["front"]);
+    assert!(fake.is_on() && window.shows("camera"));
+    assert!(!window.shows("camera-next"));
+    fake.send(frame());
+    wait_for(&mut window, |state| {
+        let form = state.entry_form().unwrap();
+        form.camera.as_ref().is_some_and(|camera| camera.started)
+    });
+    let form = window.state().entry_form().unwrap();
+    assert_eq!(form.camera.as_ref().unwrap().pixels.size(), (640, 360));
+
+    // Saving now would forget the codes.
+    window.state().save_entry(&mut Tx::at(0.0));
+    assert!(window.shows("camera"));
+
+    fake.send(ScanEvent::Rejected(QrError::OtherCode));
+    wait_for(&mut window, |state| camera_problem(state).is_some());
+    assert!(fake.is_on());
+
+    // The picture stays for a moment, with a word on what happened.
+    let camera = fake.clone();
+    let scan = std::thread::spawn(move || camera.send(ScanEvent::Found(otp(SETUP_KEY))));
+    wait_for(&mut window, |state| {
+        let form = state.entry_form().unwrap();
+        form.camera.as_ref().is_some_and(|camera| camera.found)
+    });
+    window.settle();
+    assert!(window.shows("camera") && window.accessible_text().contains("Found the QR code."));
+    wait_for(&mut window, |state| {
+        state.entry_form().unwrap().otp_scanned.is_some()
+    });
+    scan.join().unwrap();
+    assert!(!fake.is_on());
+    window.settle();
+    assert!(window.shows("otp-preview") && !window.shows("camera"));
+    window.runtime.click("confirm");
+    wait_for(&mut window, |state| state.open().unwrap().dialog.is_none());
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+}
+
+#[test]
+fn the_camera_goes_off_with_whatever_showed_it() {
+    let ways: [fn(&mut Window); 4] = [
+        |window| window.click("camera-stop"),
+        |window| window.click("cancel"),
+        |window| window.power(PowerEvent::ScreenLocked),
+        |window| window.press(Key::Command('l')),
+    ];
+    for turn_off in ways {
+        let (mut window, fake) = scanning(&["front"]);
+        assert!(fake.is_on());
+        turn_off(&mut window);
+        assert!(!fake.is_on());
+        // What it still had to say comes too late.
+        fake.send(ScanEvent::Found(otp(SETUP_KEY)));
+        window.settle();
+        if let Some(form) = window.state().entry_form() {
+            assert!(form.otp_scanned.is_none());
+        }
+    }
+}
+
+#[test]
+fn another_camera_can_be_used() {
+    let (mut window, fake) = scanning(&["front", "back"]);
+    for expected in ["back", "front"] {
+        window.click("camera-next");
+        assert_eq!(fake.on.lock().unwrap().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn a_missing_or_failing_camera_leaves_the_other_ways() {
+    let (mut window, _) = scanning(&[]);
+    assert!(window.form_error().contains("No camera"));
+    assert!(window.shows("otp-key"));
+
+    let (mut window, fake) = scanning(&["front"]);
+    fake.send(ScanEvent::Failed(CameraError::Busy));
+    wait_for(&mut window, |state| {
+        state.entry_form().unwrap().camera.is_none()
+    });
+    assert!(!fake.is_on() && window.form_error().contains("Another program"));
+    window.settle();
+    assert!(window.shows("otp-key"));
 }

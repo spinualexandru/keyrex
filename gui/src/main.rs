@@ -177,6 +177,7 @@ fn main() -> ExitCode {
     app.init(move || {
         State::start(find_vault, settings_path, activity, Some(handle))
             .with_config_file(config_file)
+            .with_cameras(app::Cameras::real())
     })
     // Rune would otherwise read its own flags from the command line.
     .args(arguments.rune)

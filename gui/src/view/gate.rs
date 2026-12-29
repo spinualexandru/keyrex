@@ -72,6 +72,7 @@ pub fn create(k: &Kit, state: &State, form: &CreateForm) -> El {
                 input: &form.password,
                 find: |s| Some(&mut s.create_form()?.password),
                 submit: |_, tx| tx.focus("confirm-password", false),
+                paste: None,
             }
             .build(k),
         )
@@ -82,6 +83,7 @@ pub fn create(k: &Kit, state: &State, form: &CreateForm) -> El {
                 input: &form.confirm,
                 find: |s| Some(&mut s.create_form()?.confirm),
                 submit: |s, tx| s.create(true, tx),
+                paste: None,
             }
             .build(k),
         )
@@ -124,6 +126,7 @@ pub fn unlock(k: &Kit, state: &State, form: &UnlockForm) -> El {
                     input: &form.password,
                     find: |s| Some(&mut s.unlock_form()?.password),
                     submit: State::unlock,
+                    paste: None,
                 }
                 .build(k),
             )

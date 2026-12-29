@@ -121,11 +121,11 @@ put options first and use `--`, for example `keyrex tag -- rename ai` or
 ### Two-Factor Codes
 
 KeyRex can generate the six-digit codes that sites ask for as a second step (TOTP), like an
-authenticator app. When a site shows a QR code, copy the setup key or `otpauth://` link it
-offers next to it:
+authenticator app. When a site shows a QR code, scan it, or copy the setup key or `otpauth://`
+link it offers next to it:
 
 ```bash
-keyrex otp add github          # Asks for the setup key, then shows a code to confirm it with
+keyrex otp add github          # Asks how to read the setup key, then shows a code to confirm it with
 keyrex otp github              # Print the current code
 keyrex otp github --copy       # Copy it instead
 keyrex otp --list              # List entries that have codes
@@ -134,11 +134,25 @@ keyrex otp remove github       # Remove the codes, keeping the entry's value
 ```
 
 `otp add` creates the entry if there is none, so an entry can hold codes and nothing else. To
-read a QR code image, use a scanner such as `zbarimg`:
+skip its question, say where the setup key comes from:
 
 ```bash
-zbarimg -q --raw qr.png | keyrex otp add github --stdin
+keyrex otp add github --camera           # Hold the QR code in front of the camera
+keyrex otp add github --image qr.png     # Read a picture or screenshot (- for standard input)
+keyrex otp add github --clipboard        # Read a copied screenshot
+keyrex otp add github --stdin < key.txt  # Read the setup key or link as text
 ```
+
+The camera's picture appears in the terminal: as real pixels in kitty, Ghostty, WezTerm, and
+others with the kitty graphics protocol, otherwise as colored half blocks, which need no special
+font, or as ASCII. `--preview kitty|blocks|ascii` overrides the choice. With several cameras,
+name one: `--camera=/dev/video2` on Linux, `--camera=1` elsewhere.
+
+The corner marks show how close to hold the code. It does not have to line up with them, and they
+turn green once it is found.
+
+QR codes are read on your computer and nothing is written to disk. The camera is on only until it
+has found the code. A picture keeps holding the setup key, so delete it afterwards.
 
 `add` and `remove` are subcommands. For an entry with such a name use `--`, for example
 `keyrex otp -- add`.
@@ -261,7 +275,8 @@ other made. Where saving or deleting something would undo such a change, the app
 * Copy a value without showing it. It clears from the clipboard after 30 seconds, when the
   vault locks, and when the app quits, and is kept out of clipboard history.
 * Reveal one value at a time. It hides again after 30 seconds.
-* See and copy [two-factor codes](#two-factor-codes), and set them up in an entry's form.
+* See and copy [two-factor codes](#two-factor-codes), and set them up in an entry's form:
+  with the camera, from a picture you choose, drop, or paste, or by typing the setup key.
 * Generate random passwords.
 * Change the master password, encrypt a vault, or remove its encryption.
 * Lock with the lock button or `Ctrl+L`, and automatically after 5 minutes without input or
@@ -347,7 +362,7 @@ Vault Information
 | `tag rename <old> <new>` | Rename a tag on every entry | — |
 | `tag remove <tag>` | Remove a tag, keeping entries | — |
 | `otp <key>`            | Show a two-factor code    | `--copy, -c`: Copy to clipboard<br>`--list`: List entries with codes |
-| `otp add <key>`        | Set up two-factor codes   | `--replace`, `--stdin`, `--yes, -y`                                 |
+| `otp add <key>`        | Set up two-factor codes   | `--camera[=<camera>]`, `--image <file>`, `--clipboard`, `--stdin`<br>`--preview <style>`, `--replace`, `--yes, -y` |
 | `otp remove <key>`     | Remove two-factor codes   | `--yes, -y`: Skip confirmation                                      |
 | `info`                 | Show vault metadata       | —                                                                   |
 | `clear`                | Clear all entries         | `--yes, -y`: Skip confirmation                                      |
@@ -371,6 +386,9 @@ src/
 ├── unlocked.rs         # An open vault for long-running programs
 ├── generator.rs        # Random password generation
 ├── otp.rs              # Two-factor setup keys and codes
+├── qr.rs               # Reading setup keys from QR codes in pictures
+├── camera.rs           # Watching a camera for a QR code
+├── viewfinder.rs       # Showing the camera's picture in the terminal
 ├── config.rs           # Multi-platform configuration management
 ├── security.rs         # Security validation utilities
 ├── session.rs          # Session password management
@@ -465,6 +483,13 @@ The following crates power KeyRex's core functionality:
 * [`clap_complete`](https://crates.io/crates/clap_complete) — Dynamic shell completions for `bash`, `fish`, `zsh`, etc.
 * [`colored`](https://crates.io/crates/colored) — Rich, colorized terminal output.
 * [`arboard`](https://crates.io/crates/arboard) — Cross-platform clipboard support.
+* [`crossterm`](https://crates.io/crates/crossterm) — Keys and screen control while the camera is shown.
+
+**QR Codes & Camera:**
+* [`rqrr`](https://crates.io/crates/rqrr) — Finding and decoding QR codes.
+* [`image`](https://crates.io/crates/image) — Decoding pictures and compressed camera frames.
+* [`linuxvideo`](https://crates.io/crates/linuxvideo) — Cameras on Linux.
+* [`nokhwa`](https://crates.io/crates/nokhwa) — Cameras on macOS and Windows.
 
 **Logging & Observability:**
 * [`tracing`](https://crates.io/crates/tracing) — Structured logging framework.

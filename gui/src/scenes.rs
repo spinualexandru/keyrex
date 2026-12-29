@@ -1,12 +1,14 @@
 //! States to render without a window: `cargo run --features devtools -- -- --snap out.png
 //! --settle --scene vault`. They use a throwaway vault, never the user's.
 
-use crate::app::{Activity, Conflict, Dialog, NOT_SAVED, PasswordTask, State};
+use crate::app::{Activity, Cameras, Conflict, Dialog, NOT_SAVED, PasswordTask, State};
+use keyrex::camera::{CameraInfo, Frame};
 use keyrex::otp::Otp;
 use keyrex::unlocked::UnlockedVault;
 use keyrex::vault::Entry;
 use rune::Tx;
 use secrecy::SecretString;
+use std::path::PathBuf;
 
 pub const PASSWORD: &str = "Correct-Horse-9";
 
@@ -68,6 +70,42 @@ pub static SCENES: &[Scene] = &[
         let form = s.entry_form().unwrap();
         form.otp_open = true;
         form.otp_input.replace_str("JBSWY3DPEHPK3PXP");
+    }),
+    ("otp-entry", |s| {
+        *s = opened();
+        s.select("aws/production");
+        s.edit_entry(&mut Tx::default());
+        s.entry_form().unwrap().open_otp();
+    }),
+    ("otp-camera", |s| {
+        *s = scanning();
+        let camera = s.entry_form().unwrap().camera.as_mut().unwrap();
+        camera.started = true;
+        let (width, height) = (640, 360);
+        let pixels = (0..width * height).flat_map(|at| {
+            let (x, y) = (at % width, at / width);
+            [(x * 200 / width) as u8, (y * 200 / height) as u8, 120]
+        });
+        let mut frame = Frame {
+            width,
+            height,
+            rgb: pixels.collect::<Vec<_>>().into(),
+        };
+        frame.mark(false);
+        let rgba = frame.rgba();
+        camera.pixels.set(width as u32, height as u32, rgba);
+    }),
+    ("otp-camera-starting", |s| *s = scanning()),
+    ("otp-scanned", |s| {
+        *s = opened();
+        s.select("aws/production");
+        s.edit_entry(&mut Tx::default());
+        s.entry_form().unwrap().open_otp();
+        let picture = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/fixtures/setup-code.png"
+        ));
+        s.drop_pictures(&[picture], &mut Tx::default());
     }),
     ("otp-tallest", |s| {
         *s = demo(Some(None), true);
@@ -132,6 +170,22 @@ pub static SCENES: &[Scene] = &[
         s.show_preferences(&mut Tx::default());
     }),
 ];
+
+/// Two cameras that show nothing by themselves.
+fn scanning() -> State {
+    let camera = |id: &str| CameraInfo {
+        id: id.into(),
+        name: id.into(),
+    };
+    let mut state = opened().with_cameras(Cameras {
+        list: Box::new(move || vec![camera("front"), camera("back")]),
+        start: Box::new(|_, _| Ok(Box::new(()))),
+    });
+    state.edit_entry(&mut Tx::default());
+    state.entry_form().unwrap().open_otp();
+    state.scan(&mut Tx::default());
+    state
+}
 
 /// A throwaway vault: absent, unencrypted, or encrypted.
 fn demo(password: Option<Option<&str>>, select: bool) -> State {

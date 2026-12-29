@@ -36,7 +36,7 @@ impl Environment {
         }
     }
 
-    fn cli(&self, args: &[&str], input: &str) -> Output {
+    fn cli(&self, args: &[&str], input: impl AsRef<[u8]>) -> Output {
         let mut child = Command::new(env!("CARGO_BIN_EXE_keyrex"))
             .arg("--config")
             .arg(&self.config)
@@ -51,18 +51,18 @@ impl Environment {
             .spawn()
             .unwrap();
         // A command that never reads its input closes the pipe early.
-        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let _ = child.stdin.take().unwrap().write_all(input.as_ref());
         child.wait_with_output().unwrap()
     }
 
-    fn succeed(&self, args: &[&str], input: &str) -> String {
+    fn succeed(&self, args: &[&str], input: impl AsRef<[u8]>) -> String {
         let output = self.cli(args, input);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {error}");
         String::from_utf8(output.stdout).unwrap()
     }
 
-    fn fail(&self, args: &[&str], input: &str) -> String {
+    fn fail(&self, args: &[&str], input: impl AsRef<[u8]>) -> String {
         let output = self.cli(args, input);
         assert!(!output.status.success(), "{args:?} succeeded");
         let error = String::from_utf8(output.stderr).unwrap();
@@ -90,6 +90,24 @@ impl Environment {
         document.write_new(&path).unwrap();
         (path, document)
     }
+}
+
+/// A screenshot of a QR code that says `text`.
+fn screenshot(text: &str) -> Vec<u8> {
+    let code = qrcode::QrCode::new(text).unwrap();
+    let colors = code.to_colors();
+    let (width, scale) = (code.width() as u32, 6);
+    let picture = image::GrayImage::from_fn((width + 8) * scale, (width + 8) * scale, |x, y| {
+        let (x, y) = ((x / scale).wrapping_sub(4), (y / scale).wrapping_sub(4));
+        let dark =
+            x < width && y < width && colors[(y * width + x) as usize] == qrcode::Color::Dark;
+        image::Luma([if dark { 0 } else { 255 }])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
 }
 
 fn otp() -> Otp {
@@ -321,4 +339,51 @@ fn logs_never_contain_arguments() {
     let log = [output.stdout, output.stderr].concat();
     let log = String::from_utf8_lossy(&log);
     assert!(log.contains("Starting KeyRex") && !log.contains("hunter2"));
+}
+
+#[test]
+fn codes_are_set_up_from_a_picture() {
+    let env = Environment::new(None);
+    let picture = screenshot(&format!("otpauth://totp/GitHub:me?secret={SETUP_KEY}"));
+    let path = env.root.path().join("code.png");
+    fs::write(&path, &picture).unwrap();
+    let path = path.to_str().unwrap();
+
+    let added = env.succeed(&["otp", "add", "github", "--image", path, "--yes"], "");
+    assert!(added.contains("Current code") && added.contains("The picture file still holds"));
+    assert!(!added.contains(SETUP_KEY));
+    assert_eq!(env.load().entries["github"].otp, Some(otp()));
+
+    let piped = ["otp", "add", "gitlab", "--image", "-", "--yes"];
+    let added = env.succeed(&piped, &picture);
+    assert!(!added.contains("still holds"));
+    assert_eq!(env.load().entries["gitlab"].otp, Some(otp()));
+
+    // The question about the unencrypted vault cannot be answered by the picture.
+    let error = env.fail(&["otp", "add", "other", "--image", "-"], &picture);
+    assert!(error.contains("--yes"));
+}
+
+#[test]
+fn a_picture_without_a_setup_code_changes_nothing() {
+    let env = Environment::new(None);
+    let piped = ["otp", "add", "github", "--image", "-", "--yes"];
+    for (picture, reason) in [
+        (screenshot("https://example.com"), "not for setting up"),
+        (b"not a picture".to_vec(), "not a PNG"),
+        (Vec::new(), "not a PNG"),
+    ] {
+        assert!(env.fail(&piped, picture).contains(reason));
+    }
+    let missing = ["otp", "add", "github", "--image", "missing.png", "--yes"];
+    assert!(env.fail(&missing, "").contains("could not be read"));
+    assert!(!env.load().entries.contains_key("github"));
+}
+
+/// Which also keeps this test from turning on the camera of whoever runs it.
+#[test]
+fn the_camera_stays_off_without_a_terminal() {
+    let env = Environment::new(None);
+    let error = env.fail(&["otp", "add", "github", "--camera", "--yes"], "");
+    assert!(error.contains("needs a terminal"), "{error}");
 }

@@ -4,6 +4,7 @@
 //! It includes all command definitions and their arguments.
 
 use crate::backup::ConflictPolicy;
+use crate::viewfinder::Preview;
 use clap::{Args, Parser, Subcommand, ValueHint};
 use clap_complete::Shell;
 use std::path::PathBuf;
@@ -233,19 +234,25 @@ pub enum OtpCommand {
     #[command(
         about = "Set up two-factor codes for an entry, creating it if needed",
         long_about = "Set up two-factor codes for an entry, creating it if needed.\n\n\
-            Asks for the setup key or otpauth:// link that the site shows next to its QR code, \
-            then prints the current code so you can confirm it on the site."
+            Reads the QR code the site shows, with the camera or from a picture, or asks for the \
+            setup key or otpauth:// link next to it. Then prints the current code so you can \
+            confirm it on the site. Without an option, asks which of these to use."
     )]
     Add {
         #[arg(help = "The entry to set up")]
         key: String,
-        #[arg(long, help = "Replace the codes the entry already has")]
-        replace: bool,
+        #[command(flatten)]
+        source: OtpSource,
         #[arg(
             long,
-            help = "Read the setup key from standard input, e.g. from a QR code scanner"
+            value_enum,
+            default_value_t,
+            value_name = "STYLE",
+            help = "How to show the camera's picture in the terminal"
         )]
-        stdin: bool,
+        preview: Preview,
+        #[arg(long, help = "Replace the codes the entry already has")]
+        replace: bool,
         #[arg(
             short,
             long,
@@ -261,6 +268,32 @@ pub enum OtpCommand {
         #[arg(short, long, help = "Skip confirmation prompt")]
         yes: bool,
     },
+}
+
+/// Where the setup key comes from. Asked for if none is given.
+#[derive(Args, Debug, Default)]
+#[group(multiple = false)]
+pub struct OtpSource {
+    #[arg(
+        long,
+        value_name = "CAMERA",
+        num_args = 0..=1,
+        // `--camera github` would otherwise take the entry for a camera.
+        require_equals = true,
+        help = "Scan the QR code with the camera, or with a certain one: --camera=/dev/video2"
+    )]
+    pub camera: Option<Option<String>>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        help = "Read the QR code from a picture or screenshot (\"-\" for standard input)"
+    )]
+    pub image: Option<PathBuf>,
+    #[arg(long, help = "Read the QR code from a copied screenshot")]
+    pub clipboard: bool,
+    #[arg(long, help = "Read the setup key or link from standard input")]
+    pub stdin: bool,
 }
 
 #[derive(Subcommand, Debug, Clone, Copy)]
@@ -571,12 +604,34 @@ mod tests {
 
         assert!(matches!(
             otp(&["add", "github", "--replace", "--stdin", "-y"]).unwrap().command,
-            Some(OtpCommand::Add { key, replace: true, stdin: true, yes: true }) if key == "github"
+            Some(OtpCommand::Add { key, replace: true, source, yes: true, preview: Preview::Auto })
+                if key == "github" && source.stdin
         ));
         assert!(matches!(
             otp(&["remove", "github"]).unwrap().command,
             Some(OtpCommand::Remove { key, yes: false }) if key == "github"
         ));
+        let source = |args: &[&str]| match otp(&[&["add"], args].concat()).map(|it| it.command) {
+            Ok(Some(OtpCommand::Add { key, source, .. })) if key == "github" => Ok(source),
+            Ok(_) => panic!("Expected otp add github"),
+            Err(error) => Err(error),
+        };
+        // The entry is not mistaken for a camera, whichever comes first.
+        for args in [["--camera", "github"], ["github", "--camera"]] {
+            assert_eq!(source(&args).unwrap().camera, Some(None));
+        }
+        assert_eq!(
+            source(&["--camera=/dev/video2", "github"]).unwrap().camera,
+            Some(Some("/dev/video2".into()))
+        );
+        assert_eq!(
+            source(&["github", "--image", "-"]).unwrap().image,
+            Some("-".into())
+        );
+        assert!(source(&["github", "--clipboard"]).unwrap().clipboard);
+        assert!(source(&["github", "--clipboard", "--camera"]).is_err());
+        assert!(source(&["github", "--stdin", "--image", "x.png"]).is_err());
+        assert!(source(&["github", "--preview", "ascii"]).is_ok());
         // A setup key on the command line would stay in the shell history.
         assert!(otp(&["add", "github", "JBSWY3DPEHPK3PXP"]).is_err());
         // Entries named like a subcommand stay reachable, as with `tag`.

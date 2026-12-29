@@ -36,6 +36,7 @@ features = [
     "desktop-shell",
     "embedded-sans",
     "full-runtime",
+    "native-file-dialog",
     "partial-damage",
     "retained-paint",
     "text-edit",
