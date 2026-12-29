@@ -1886,12 +1886,17 @@ fn a_missing_or_failing_camera_leaves_the_other_ways() {
     assert!(window.form_error().contains("No camera"));
     assert!(window.shows("otp-key"));
 
-    let (mut window, fake) = scanning(&["front"]);
-    fake.send(ScanEvent::Failed(CameraError::Busy));
-    wait_for(&mut window, |state| {
-        state.entry_form().unwrap().camera.is_none()
-    });
-    assert!(!fake.is_on() && window.form_error().contains("Another program"));
-    window.settle();
-    assert!(window.shows("otp-key"));
+    for (error, message) in [
+        (CameraError::Busy, "Another program"),
+        (CameraError::Denied, "does not allow access"),
+    ] {
+        let (mut window, fake) = scanning(&["front"]);
+        fake.send(ScanEvent::Failed(error));
+        wait_for(&mut window, |state| {
+            state.entry_form().unwrap().camera.is_none()
+        });
+        assert!(!fake.is_on() && window.form_error().contains(message));
+        window.settle();
+        assert!(window.shows("otp-key") && window.shows("otp-picture"));
+    }
 }

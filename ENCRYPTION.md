@@ -214,7 +214,7 @@ Descriptive messages are returned to the CLI layer for user-friendly error outpu
 | **Tamper Detection**         | GCM authentication tag              | ✅ Implemented                 |
 | **Randomness Source**        | OS CSPRNG via `OsRng`               | ✅ Implemented                 |
 
-> ⚠️ The password caching behavior mentioned in the README is implemented at the CLI level, not inside `crypto.rs`.
+> ⚠️ Password caching is implemented at the CLI level, not inside `crypto.rs`.
 > This design choice keeps the crypto layer stateless and secure.
 
 ---

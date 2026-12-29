@@ -234,9 +234,8 @@ pub enum OtpCommand {
     #[command(
         about = "Set up two-factor codes for an entry, creating it if needed",
         long_about = "Set up two-factor codes for an entry, creating it if needed.\n\n\
-            Reads the QR code the site shows, with the camera or from a picture, or asks for the \
-            setup key or otpauth:// link next to it. Then prints the current code so you can \
-            confirm it on the site. Without an option, asks which of these to use."
+            Use the QR code or setup key the site shows. Without an option, asks how you want to \
+            add it. Then prints a code to enter on the site."
     )]
     Add {
         #[arg(help = "The entry to set up")]

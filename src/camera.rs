@@ -32,7 +32,15 @@ pub enum CameraError {
     Unknown { name: String, available: String },
     #[error("Another program is using the camera")]
     Busy,
-    #[error("The system does not allow access to the camera")]
+    // macOS asks only once, and on behalf of the terminal that keyrex runs in.
+    #[cfg_attr(
+        target_os = "macos",
+        error("macOS does not allow access to the camera. Allow your terminal in System Settings → Privacy & Security → Camera, then try again")
+    )]
+    #[cfg_attr(
+        not(target_os = "macos"),
+        error("The system does not allow access to the camera")
+    )]
     Denied,
     #[error("The camera only offers picture formats that are not supported")]
     Format,
