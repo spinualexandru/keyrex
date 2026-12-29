@@ -309,7 +309,7 @@ fn quote_powershell(path: &Path) -> String {
 
 const BASH_DYNAMIC: &str = r#"
 
-# Dynamic KeyRex key completion for get, update, and remove.
+# Dynamic KeyRex key completion for get, update, remove, and otp.
 _keyrex_complete_keys_command() {
     local -a keyrex_args=()
     local i=1
@@ -371,6 +371,21 @@ _keyrex_complete_with_keys() {
                 return 0
             fi
             ;;
+        otp)
+            local previous="${COMP_WORDS[COMP_CWORD-1]}"
+            if [[ "$cur" != -* && ( $COMP_CWORD -eq $((subcommand_index + 1)) \
+                || ( $COMP_CWORD -eq $((subcommand_index + 2)) \
+                    && ( "$previous" == add || "$previous" == remove ) ) ) ]]; then
+                COMPREPLY=()
+                if [[ $COMP_CWORD -eq $((subcommand_index + 1)) ]]; then
+                    COMPREPLY=($(compgen -W "add remove" -- "$cur"))
+                fi
+                while IFS= read -r key; do
+                    [[ "$key" == "$cur"* ]] && COMPREPLY+=("$key")
+                done < <(_keyrex_complete_keys_command)
+                return 0
+            fi
+            ;;
     esac
 
     _keyrex "$@"
@@ -381,7 +396,7 @@ complete -F _keyrex_complete_with_keys -o bashdefault -o default keyrex
 
 const FISH_DYNAMIC: &str = r#"
 
-# Dynamic KeyRex key completion for get, update, and remove.
+# Dynamic KeyRex key completion for get, update, remove, and otp.
 function __keyrex_complete_keys
     set -l tokens (commandline -opc)
     set -l keyrex_args
@@ -405,12 +420,12 @@ function __keyrex_complete_keys
     command keyrex $keyrex_args keys 2>/dev/null
 end
 
-complete -c keyrex -n '__fish_seen_subcommand_from get update remove' -f -a '(__keyrex_complete_keys)'
+complete -c keyrex -n '__fish_seen_subcommand_from get update remove otp' -f -a '(__keyrex_complete_keys)'
 "#;
 
 const ZSH_DYNAMIC: &str = r#"
 
-# Dynamic KeyRex key completion for get, update, and remove.
+# Dynamic KeyRex key completion for get, update, remove, and otp.
 _keyrex_complete_keys_command() {
     local -a keyrex_args keys
     local -i i=2
@@ -467,6 +482,20 @@ _keyrex_complete_with_keys() {
             if (( CURRENT == subcommand_index + 1 )); then
                 _keyrex_complete_keys_command
                 return
+            fi
+            ;;
+        otp)
+            if [[ "${words[CURRENT]}" != -* ]]; then
+                if (( CURRENT == subcommand_index + 1 )); then
+                    compadd add remove
+                    _keyrex_complete_keys_command
+                    return
+                fi
+                if (( CURRENT == subcommand_index + 2 )) \
+                    && [[ "${words[CURRENT-1]}" == (add|remove) ]]; then
+                    _keyrex_complete_keys_command
+                    return
+                fi
             fi
             ;;
     esac

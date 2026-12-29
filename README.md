@@ -17,6 +17,7 @@ It combines robust encryption, clear operational feedback, and a polished comman
 *  **AES-256 Encryption** — Optional password-protected encryption with industry-standard algorithms.
 *  **Elegant CLI** — A clean, color-coded interface designed for usability and clarity.
 *  **Desktop App** — The same vault in a window, with auto-lock and a self-clearing clipboard. See [Desktop App](#desktop-app).
+*  **Two-Factor Codes** — Generates the 2FA codes of your accounts, offline. See [Two-Factor Codes](#two-factor-codes).
 *  **Search & Filter** — Quickly locate entries with pattern-based search.
 *  **Vault Analytics** — Track creation, update, and access timestamps.
 *  **Safety Mechanisms** — Built-in confirmation for destructive operations and duplicate prevention.
@@ -117,6 +118,75 @@ put options first and use `--`, for example `keyrex tag -- rename ai` or
 
 ---
 
+### Two-Factor Codes
+
+KeyRex can generate the six-digit codes that sites ask for as a second step (TOTP), like an
+authenticator app. When a site shows a QR code, scan it, or copy the setup key or `otpauth://`
+link it offers next to it:
+
+```bash
+keyrex otp add github          # Asks how to read the setup key, then shows a code to confirm it with
+keyrex otp github              # Print the current code
+keyrex otp github --copy       # Copy it instead
+keyrex otp --list              # List entries that have codes
+keyrex otp add github --replace  # Set up new codes for the entry
+keyrex otp remove github       # Remove the codes, keeping the entry's value
+```
+
+`otp add` creates the entry if there is none, so an entry can hold codes and nothing else. To
+skip its question, say where the setup key comes from:
+
+```bash
+keyrex otp add github --camera           # Hold the QR code in front of the camera
+keyrex otp add github --image qr.png     # Read a picture or screenshot (- for standard input)
+keyrex otp add github --clipboard        # Read a copied screenshot
+keyrex otp add github --stdin < key.txt  # Read the setup key or link as text
+```
+
+The camera's picture appears in the terminal: as real pixels in kitty, Ghostty, WezTerm, and
+others with the kitty graphics protocol, otherwise as colored half blocks, which need no special
+font, or as ASCII. `--preview kitty|blocks|ascii` overrides the choice. With several cameras,
+name one: `--camera=/dev/video2` on Linux, `--camera=1` elsewhere.
+
+The corner marks show how close to hold the code. It does not have to line up with them, and they
+turn green once it is found.
+
+QR codes are read on your computer and nothing is written to disk. The camera is on only until it
+has found the code. A picture keeps holding the setup key, so delete it afterwards.
+
+`add` and `remove` are subcommands. For an entry with such a name use `--`, for example
+`keyrex otp -- add`.
+
+Setup keys are never printed by any command, and `list`, `search` and `get` ignore them. Only
+`keyrex vault export --plaintext` writes them out readably. Keep the recovery codes the site
+gives you as well: without them, losing the vault can mean losing the account.
+
+**Password and codes in one vault** protect you when a site leaks your password or you are
+tricked into typing it somewhere, but whoever opens the vault has both. To keep them apart, put
+the codes in a vault with another password:
+
+```bash
+keyrex --config ~/.config/keyrex/codes.toml otp github
+```
+
+**Unencrypted vaults:** anyone who can read the file could generate your codes, so KeyRex asks
+before storing a setup key in one. Change that in `config.toml`, or in the desktop app's
+preferences, which edit the same setting:
+
+```toml
+[otp]
+unencrypted = "confirm"  # or "allow", or "refuse"
+```
+
+With `refuse`, `keyrex decrypt` and imports that would leave setup keys unencrypted fail too,
+even with `--yes`.
+
+**Older versions:** KeyRex 0.4.0 and earlier cannot open a vault that holds codes, because they
+would erase them. Update the CLI and the desktop app together. Vaults without codes are not
+affected.
+
+---
+
 ### Vault Management
 
 ```bash
@@ -166,7 +236,8 @@ Before modifying an existing vault, import saves its exact contents beside it as
 native vault recovery copies, so restore one by copying it back to the configured
 vault location while KeyRex is closed. A recovery copy keeps the old vault's
 protection, so delete it once you no longer need it; `keyrex encrypt` lists any
-unencrypted copies still beside the vault. Import rejects symlinked backup files,
+unencrypted copies still beside the vault. `--on-conflict overwrite` keeps an entry's local
+two-factor codes when the backup has none for it. Import rejects symlinked backup files,
 invalid entries, duplicate keys or unknown fields inside a backup, and unsupported
 formats. Backup and recovery files use owner-only permissions on Unix.
 
@@ -204,13 +275,15 @@ other made. Where saving or deleting something would undo such a change, the app
 * Copy a value without showing it. It clears from the clipboard after 30 seconds, when the
   vault locks, and when the app quits, and is kept out of clipboard history.
 * Reveal one value at a time. It hides again after 30 seconds.
+* See and copy [two-factor codes](#two-factor-codes), and set them up in an entry's form:
+  with the camera, from a picture you choose, drop, or paste, or by typing the setup key.
 * Generate random passwords.
 * Change the master password, encrypt a vault, or remove its encryption.
 * Lock with the lock button or `Ctrl+L`, and automatically after 5 minutes without input or
   when the computer sleeps or its screen locks.
 
 Other shortcuts: `Ctrl+F` search, `Ctrl+N` add, `Ctrl+E` edit, `Ctrl+C` copy the selected
-value, `Ctrl+,` preferences, arrow keys to move through the list. On macOS, use `⌘`.
+value, `Ctrl+T` copy its two-factor code, `Ctrl+,` preferences, arrow keys to move through the list. On macOS, use `⌘`.
 
 Vaults may be left unencrypted. The app then shows a small "Not encrypted" label at the bottom
 left that explains the risk and can be dismissed, once or for good.
@@ -288,6 +361,9 @@ Vault Information
 | `tag [<name>] [<tag>]` | Tag entries or query tags | `--replace`, `--remove`, `--list`, `--include-keys` |
 | `tag rename <old> <new>` | Rename a tag on every entry | — |
 | `tag remove <tag>` | Remove a tag, keeping entries | — |
+| `otp <key>`            | Show a two-factor code    | `--copy, -c`: Copy to clipboard<br>`--list`: List entries with codes |
+| `otp add <key>`        | Set up two-factor codes   | `--camera[=<camera>]`, `--image <file>`, `--clipboard`, `--stdin`<br>`--preview <style>`, `--replace`, `--yes, -y` |
+| `otp remove <key>`     | Remove two-factor codes   | `--yes, -y`: Skip confirmation                                      |
 | `info`                 | Show vault metadata       | —                                                                   |
 | `clear`                | Clear all entries         | `--yes, -y`: Skip confirmation                                      |
 | `vault export [path]`   | Export an encrypted logical backup | `--plaintext`: Export readable JSON |
@@ -309,6 +385,10 @@ src/
 ├── crypto.rs           # AES-256-GCM encryption implementation
 ├── unlocked.rs         # An open vault for long-running programs
 ├── generator.rs        # Random password generation
+├── otp.rs              # Two-factor setup keys and codes
+├── qr.rs               # Reading setup keys from QR codes in pictures
+├── camera.rs           # Watching a camera for a QR code
+├── viewfinder.rs       # Showing the camera's picture in the terminal
 ├── config.rs           # Multi-platform configuration management
 ├── security.rs         # Security validation utilities
 ├── session.rs          # Session password management
@@ -319,6 +399,7 @@ src/
     ├── mod.rs          # Command router
     ├── crud.rs         # Add, Get, Update, Remove handlers
     ├── query.rs        # List, Search, Info, Keys handlers
+    ├── otp.rs          # Two-factor code handlers
     ├── security.rs     # Encrypt, Decrypt handlers
     ├── vault.rs        # Vault export/import handlers
     └── meta.rs         # Clear handler
@@ -392,6 +473,7 @@ The following crates power KeyRex's core functionality:
 * [`aes-gcm`](https://crates.io/crates/aes-gcm) — AES-256-GCM authenticated encryption.
 * [`pbkdf2`](https://crates.io/crates/pbkdf2) — Password-based key derivation using HMAC-SHA256.
 * [`sha2`](https://crates.io/crates/sha2) — Secure hash functions used in PBKDF2.
+* [`sha1`](https://crates.io/crates/sha1) — Used only for two-factor codes, whose standard requires it.
 * [`zeroize`](https://crates.io/crates/zeroize) — Secure memory zeroization to protect key material.
 * [`rand`](https://crates.io/crates/rand) — Cryptographically secure random number generation.
 * [`rpassword`](https://crates.io/crates/rpassword) — Safe password input for the CLI.
@@ -401,6 +483,13 @@ The following crates power KeyRex's core functionality:
 * [`clap_complete`](https://crates.io/crates/clap_complete) — Dynamic shell completions for `bash`, `fish`, `zsh`, etc.
 * [`colored`](https://crates.io/crates/colored) — Rich, colorized terminal output.
 * [`arboard`](https://crates.io/crates/arboard) — Cross-platform clipboard support.
+* [`crossterm`](https://crates.io/crates/crossterm) — Keys and screen control while the camera is shown.
+
+**QR Codes & Camera:**
+* [`rqrr`](https://crates.io/crates/rqrr) — Finding and decoding QR codes.
+* [`image`](https://crates.io/crates/image) — Decoding pictures and compressed camera frames.
+* [`linuxvideo`](https://crates.io/crates/linuxvideo) — Cameras on Linux.
+* [`nokhwa`](https://crates.io/crates/nokhwa) — Cameras on macOS and Windows.
 
 **Logging & Observability:**
 * [`tracing`](https://crates.io/crates/tracing) — Structured logging framework.
@@ -408,7 +497,8 @@ The following crates power KeyRex's core functionality:
 
 **Configuration & Data:**
 * [`serde`](https://crates.io/crates/serde) & [`serde_json`](https://crates.io/crates/serde_json) — Data serialization and vault persistence.
-* [`toml`](https://crates.io/crates/toml) — TOML configuration file parsing.
+* [`toml`](https://crates.io/crates/toml) & [`toml_edit`](https://crates.io/crates/toml_edit) — TOML configuration file parsing and editing.
+* [`percent-encoding`](https://crates.io/crates/percent-encoding) — Decoding of `otpauth://` links.
 * [`shellexpand`](https://crates.io/crates/shellexpand) — Environment variable expansion in config paths.
 * [`chrono`](https://crates.io/crates/chrono) — Timestamp management with `serde` integration.
 * [`dirs`](https://crates.io/crates/dirs) — Cross-platform handling of user directories.

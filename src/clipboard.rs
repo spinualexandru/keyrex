@@ -2,13 +2,18 @@
 //!
 //! Wayland requires a clipboard owner to remain available after the CLI exits.
 //! `wl-copy` handles that by forking into the background, so prefer it when
-//! running in a Wayland session and fall back to arboard elsewhere.
+//! running in a Wayland session and fall back to arboard elsewhere. Pictures are read with
+//! `wl-paste` for the same reason: arboard only sees what X11 programs are shown.
 
 use arboard::{Clipboard, Set};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use thiserror::Error;
 use tracing::warn;
+use zeroize::Zeroizing;
+
+/// More than an uncompressed screenshot of several large screens.
+const MAX_IMAGE: u64 = 256 * 1024 * 1024;
 
 #[derive(Error, Debug)]
 pub enum ClipboardError {
@@ -18,8 +23,88 @@ pub enum ClipboardError {
     #[error("wl-copy exited with status {0}")]
     WlCopyStatus(String),
 
+    #[error("wl-paste failed: {0}")]
+    WlPaste(#[source] io::Error),
+
+    #[error("there is no picture on the clipboard")]
+    NoImage,
+
     #[error("clipboard not available: {0}")]
     Arboard(#[from] arboard::Error),
+}
+
+/// A picture from the clipboard.
+pub enum ClipboardImage {
+    /// As a file would hold it, for example a PNG.
+    Encoded(Zeroizing<Vec<u8>>),
+    /// Four bytes per pixel: red, green, blue, opacity.
+    Rgba {
+        width: usize,
+        height: usize,
+        pixels: Vec<u8>,
+    },
+}
+
+pub fn paste_image() -> Result<ClipboardImage, ClipboardError> {
+    if is_wayland_session() {
+        match paste_with_wl_paste(|| Command::new("wl-paste")) {
+            Err(ClipboardError::WlPaste(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            result => return result.map(ClipboardImage::Encoded),
+        }
+    }
+    match Clipboard::new()?.get_image() {
+        Ok(image) => Ok(ClipboardImage::Rgba {
+            width: image.width,
+            height: image.height,
+            pixels: image.bytes.into_owned(),
+        }),
+        Err(arboard::Error::ContentNotAvailable) => Err(ClipboardError::NoImage),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn paste_with_wl_paste(
+    wl_paste: impl Fn() -> Command,
+) -> Result<Zeroizing<Vec<u8>>, ClipboardError> {
+    let offered = wl_paste()
+        .arg("--list-types")
+        .stdin(Stdio::null())
+        // It complains when the clipboard is empty, which is said better below.
+        .stderr(Stdio::null())
+        .output()
+        .map_err(ClipboardError::WlPaste)?;
+    let offered = String::from_utf8_lossy(&offered.stdout);
+    let wanted = ["png", "webp", "bmp", "jpeg", "gif"].map(|format| format!("image/{format}"));
+    let Some(wanted) = wanted
+        .iter()
+        .find(|wanted| offered.lines().any(|line| line.trim() == *wanted))
+    else {
+        return Err(ClipboardError::NoImage);
+    };
+
+    let mut child = wl_paste()
+        .args(["--no-newline", "--type", wanted])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(ClipboardError::WlPaste)?;
+    let mut image = Zeroizing::new(Vec::new());
+    let read = match child.stdout.take() {
+        // Closes the pipe afterwards, which ends a wl-paste that has more to say.
+        Some(stdout) => stdout.take(MAX_IMAGE).read_to_end(&mut image).map(drop),
+        None => Ok(()),
+    };
+    let status = child.wait().map_err(ClipboardError::WlPaste)?;
+    read.map_err(ClipboardError::WlPaste)?;
+    if image.is_empty() {
+        let error = io::Error::other(status.to_string());
+        return Err(if status.success() {
+            ClipboardError::NoImage
+        } else {
+            ClipboardError::WlPaste(error)
+        });
+    }
+    Ok(image)
 }
 
 pub fn copy_text(text: &str) -> Result<(), ClipboardError> {
@@ -137,6 +222,36 @@ mod tests {
             result,
             Err(ClipboardError::WlCopyIo(error)) if error.kind() == io::ErrorKind::NotFound
         ));
+    }
+
+    /// Stand-ins for `wl-paste`, run by `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_picture_is_pasted_in_a_format_that_can_be_read() {
+        let paste = |script: &'static str| {
+            paste_with_wl_paste(|| {
+                let mut command = Command::new("sh");
+                command.args(["-c", script, "wl-paste"]);
+                command
+            })
+        };
+        const BROWSER: &str = r#"
+            [ "$1" = --list-types ] && { printf 'text/html\nimage/tiff\nimage/png\n'; exit 0; }
+            printf '%s' "$*"
+        "#;
+        assert_eq!(
+            *paste(BROWSER).unwrap(),
+            b"--no-newline --type image/png".to_vec()
+        );
+        const TEXT: &str = r#"
+            [ "$1" = --list-types ] && { echo text/plain; exit 0; }
+            echo unexpected
+        "#;
+        assert!(matches!(paste(TEXT), Err(ClipboardError::NoImage)));
+        const EMPTY: &str = "echo 'Nothing is copied' >&2; exit 1";
+        assert!(matches!(paste(EMPTY), Err(ClipboardError::NoImage)));
+        const GONE: &str = r#"[ "$1" = --list-types ] && { echo image/png; exit 0; }; exit 1"#;
+        assert!(matches!(paste(GONE), Err(ClipboardError::WlPaste(_))));
     }
 
     /// Stand-ins for `wl-copy`, run by `sh`. They exit like the real one: a bad option or a

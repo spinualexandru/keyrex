@@ -146,6 +146,15 @@ fn files(config: Option<PathBuf>, development: bool) -> (FindVault, Option<PathB
     (find_vault, None)
 }
 
+/// keyrex's configuration, for the settings the app shares with the CLI. Development builds use
+/// the user's only if `--config` says so, as with the vault.
+fn config_file(config: Option<PathBuf>, development: bool) -> Option<PathBuf> {
+    if development && config.is_none() {
+        return None;
+    }
+    Config::file(config).ok()
+}
+
 fn main() -> ExitCode {
     let arguments = match parse(std::env::args().skip(1)) {
         Ok(Some(arguments)) => arguments,
@@ -157,20 +166,26 @@ fn main() -> ExitCode {
     };
 
     set_icon();
-    let (find_vault, settings_path) = files(arguments.config, cfg!(feature = "devtools"));
+    let development = cfg!(feature = "devtools");
+    let config_file = config_file(arguments.config.clone(), development);
+    let (find_vault, settings_path) = files(arguments.config, development);
     let activity = app::Activity::default();
     let (keys, pointer) = (activity.clone(), activity.clone());
 
     let app = hooks(App::new_with(spec(), || unreachable!("replaced below")));
     let handle = app.handle();
-    app.init(move || State::start(find_vault, settings_path, activity, Some(handle)))
-        // Rune would otherwise read its own flags from the command line.
-        .args(arguments.rune)
-        .app_id("keyrex")
-        .titlebar(view::TITLEBAR)
-        .exclude_from_capture(true)
-        .on_window_key(move |_| keys.touch())
-        .on_window_pointer(move |_| pointer.touch())
-        .run();
+    app.init(move || {
+        State::start(find_vault, settings_path, activity, Some(handle))
+            .with_config_file(config_file)
+            .with_cameras(app::Cameras::real())
+    })
+    // Rune would otherwise read its own flags from the command line.
+    .args(arguments.rune)
+    .app_id("keyrex")
+    .titlebar(view::TITLEBAR)
+    .exclude_from_capture(true)
+    .on_window_key(move |_| keys.touch())
+    .on_window_pointer(move |_| pointer.touch())
+    .run();
     ExitCode::SUCCESS
 }

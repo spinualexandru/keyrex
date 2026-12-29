@@ -5,6 +5,7 @@
 //! for testing and integration purposes.
 
 pub mod backup;
+pub mod camera;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -13,12 +14,15 @@ pub mod config;
 pub mod crypto;
 pub mod generator;
 pub mod logging;
+pub mod otp;
 pub mod output;
+pub mod qr;
 pub mod security;
 pub mod session;
 mod storage;
 pub mod unlocked;
 pub mod vault;
+pub mod viewfinder;
 
 // Test utilities should only be available in test mode
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "keyrex-gui"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Desktop app for keyrex vaults."
 license = "Apache-2.0"
@@ -36,6 +36,7 @@ features = [
     "desktop-shell",
     "embedded-sans",
     "full-runtime",
+    "native-file-dialog",
     "partial-damage",
     "retained-paint",
     "text-edit",

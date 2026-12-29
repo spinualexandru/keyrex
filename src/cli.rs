@@ -4,6 +4,7 @@
 //! It includes all command definitions and their arguments.
 
 use crate::backup::ConflictPolicy;
+use crate::viewfinder::Preview;
 use clap::{Args, Parser, Subcommand, ValueHint};
 use clap_complete::Shell;
 use std::path::PathBuf;
@@ -57,12 +58,7 @@ pub enum Command {
 
     #[command(about = "List all entries in KeyRex")]
     List {
-        #[arg(
-            short,
-            long,
-            help = "Show values (default: keys only)",
-            default_value = "true"
-        )]
+        #[arg(short, long, help = "Show values (default: keys only)")]
         values: bool,
         #[arg(short, long, help = "Sort entries alphabetically")]
         sort: bool,
@@ -78,6 +74,9 @@ pub enum Command {
 
     #[command(about = "Tag entries, find entries by tag, or manage tags")]
     Tag(TagArgs),
+
+    #[command(about = "Show two-factor (2FA) codes, or set them up")]
+    Otp(OtpArgs),
 
     #[command(about = "Export, restore, or merge portable vault backups")]
     Vault {
@@ -202,6 +201,99 @@ pub enum TagCommand {
 
     #[command(about = "Remove a tag from every entry, keeping the entries")]
     Remove { tag: String },
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+pub struct OtpArgs {
+    #[arg(
+        value_name = "KEY",
+        required_unless_present = "list",
+        help = "The entry whose current code to show"
+    )]
+    pub key: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        help = "Copy the code to the clipboard instead of printing it"
+    )]
+    pub copy: bool,
+
+    #[arg(long, conflicts_with_all = ["key", "copy"],
+        help = "List the entries that have two-factor codes")]
+    pub list: bool,
+
+    #[command(subcommand)]
+    pub command: Option<OtpCommand>,
+}
+
+/// Setup keys are never arguments: those end up in the shell history and process list.
+#[derive(Subcommand, Debug)]
+pub enum OtpCommand {
+    #[command(
+        about = "Set up two-factor codes for an entry, creating it if needed",
+        long_about = "Set up two-factor codes for an entry, creating it if needed.\n\n\
+            Reads the QR code the site shows, with the camera or from a picture, or asks for the \
+            setup key or otpauth:// link next to it. Then prints the current code so you can \
+            confirm it on the site. Without an option, asks which of these to use."
+    )]
+    Add {
+        #[arg(help = "The entry to set up")]
+        key: String,
+        #[command(flatten)]
+        source: OtpSource,
+        #[arg(
+            long,
+            value_enum,
+            default_value_t,
+            value_name = "STYLE",
+            help = "How to show the camera's picture in the terminal"
+        )]
+        preview: Preview,
+        #[arg(long, help = "Replace the codes the entry already has")]
+        replace: bool,
+        #[arg(
+            short,
+            long,
+            help = "Skip confirmation before storing the setup key in an unencrypted vault"
+        )]
+        yes: bool,
+    },
+
+    #[command(about = "Remove the two-factor codes of an entry, keeping its value")]
+    Remove {
+        #[arg(help = "The entry to remove codes from")]
+        key: String,
+        #[arg(short, long, help = "Skip confirmation prompt")]
+        yes: bool,
+    },
+}
+
+/// Where the setup key comes from. Asked for if none is given.
+#[derive(Args, Debug, Default)]
+#[group(multiple = false)]
+pub struct OtpSource {
+    #[arg(
+        long,
+        value_name = "CAMERA",
+        num_args = 0..=1,
+        // `--camera github` would otherwise take the entry for a camera.
+        require_equals = true,
+        help = "Scan the QR code with the camera, or with a certain one: --camera=/dev/video2"
+    )]
+    pub camera: Option<Option<String>>,
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        help = "Read the QR code from a picture or screenshot (\"-\" for standard input)"
+    )]
+    pub image: Option<PathBuf>,
+    #[arg(long, help = "Read the QR code from a copied screenshot")]
+    pub clipboard: bool,
+    #[arg(long, help = "Read the setup key or link from standard input")]
+    pub stdin: bool,
 }
 
 #[derive(Subcommand, Debug, Clone, Copy)]
@@ -497,11 +589,61 @@ mod tests {
     }
 
     #[test]
+    fn otp_arguments() {
+        let otp = |args: &[&str]| match parse_cli(&[&["otp"], args].concat()).map(|c| c.command) {
+            Ok(Command::Otp(args)) => Ok(args),
+            Ok(_) => panic!("Expected otp"),
+            Err(error) => Err(error),
+        };
+        let args = otp(&["github", "-c"]).unwrap();
+        assert_eq!(args.key.as_deref(), Some("github"));
+        assert!(args.copy && !args.list && args.command.is_none());
+        assert!(otp(&["--list"]).unwrap().list);
+        assert!(otp(&[]).is_err());
+        assert!(otp(&["github", "--list"]).is_err());
+
+        assert!(matches!(
+            otp(&["add", "github", "--replace", "--stdin", "-y"]).unwrap().command,
+            Some(OtpCommand::Add { key, replace: true, source, yes: true, preview: Preview::Auto })
+                if key == "github" && source.stdin
+        ));
+        assert!(matches!(
+            otp(&["remove", "github"]).unwrap().command,
+            Some(OtpCommand::Remove { key, yes: false }) if key == "github"
+        ));
+        let source = |args: &[&str]| match otp(&[&["add"], args].concat()).map(|it| it.command) {
+            Ok(Some(OtpCommand::Add { key, source, .. })) if key == "github" => Ok(source),
+            Ok(_) => panic!("Expected otp add github"),
+            Err(error) => Err(error),
+        };
+        // The entry is not mistaken for a camera, whichever comes first.
+        for args in [["--camera", "github"], ["github", "--camera"]] {
+            assert_eq!(source(&args).unwrap().camera, Some(None));
+        }
+        assert_eq!(
+            source(&["--camera=/dev/video2", "github"]).unwrap().camera,
+            Some(Some("/dev/video2".into()))
+        );
+        assert_eq!(
+            source(&["github", "--image", "-"]).unwrap().image,
+            Some("-".into())
+        );
+        assert!(source(&["github", "--clipboard"]).unwrap().clipboard);
+        assert!(source(&["github", "--clipboard", "--camera"]).is_err());
+        assert!(source(&["github", "--stdin", "--image", "x.png"]).is_err());
+        assert!(source(&["github", "--preview", "ascii"]).is_ok());
+        // A setup key on the command line would stay in the shell history.
+        assert!(otp(&["add", "github", "JBSWY3DPEHPK3PXP"]).is_err());
+        // Entries named like a subcommand stay reachable, as with `tag`.
+        assert_eq!(otp(&["--", "add"]).unwrap().key.as_deref(), Some("add"));
+    }
+
+    #[test]
     fn test_parse_list_command() {
         let cli = parse_cli(&["list"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default is true
+                assert!(!values, "secrets are only listed on request");
                 assert!(!sort);
             }
             _ => panic!("Expected List command"),
@@ -509,12 +651,11 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_list_command_no_values() {
-        // List defaults to values=true, this test verifies default behavior
-        let cli = parse_cli(&["list"]).unwrap();
+    fn test_parse_list_command_with_values() {
+        let cli = parse_cli(&["list", "--values"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default is true
+                assert!(values);
                 assert!(!sort);
             }
             _ => panic!("Expected List command"),
@@ -526,7 +667,7 @@ mod tests {
         let cli = parse_cli(&["list", "--sort"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values);
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command with sort"),
@@ -538,7 +679,7 @@ mod tests {
         let cli = parse_cli(&["list", "-s"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values);
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command with sort"),
@@ -797,7 +938,7 @@ mod tests {
         let cli = parse_cli(&["list", "--sort"]).unwrap();
         match cli.command {
             Command::List { values, sort } => {
-                assert!(values); // default
+                assert!(!values);
                 assert!(sort);
             }
             _ => panic!("Expected List command"),

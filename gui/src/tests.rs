@@ -2,9 +2,16 @@
 //! out but never shown, against real vault files in a temporary directory. Its clipboard is
 //! in memory.
 
-use crate::app::{Activity, Conflict, Copied, Deadline, Dialog, FindVault, Moment, Screen, State};
+use crate::app::{
+    Activity, Cameras, Conflict, Copied, Deadline, Dialog, FindVault, Moment, OnScanEvent, Screen,
+    State,
+};
 use crate::settings::Settings;
-use crate::{Arguments, files, hooks, parse, spec};
+use crate::{Arguments, config_file, files, hooks, parse, spec};
+use keyrex::camera::{CameraError, CameraInfo, Frame, ScanEvent};
+use keyrex::config::{Config, UnencryptedOtp};
+use keyrex::otp::Otp;
+use keyrex::qr::QrError;
 use keyrex::unlocked::{UnlockedVault, VaultStatus};
 use keyrex::vault::{Entry, Vault, VaultError};
 use rune::clipboard::{self, MemoryClipboard};
@@ -14,6 +21,7 @@ use rune::{
 };
 use secrecy::SecretString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 const PASSWORD: &str = "Correct-Horse-9";
@@ -41,6 +49,7 @@ fn entry(key: &str, value: &str, tags: &[&str]) -> Entry {
         key: key.into(),
         value: value.into(),
         tags: tags.iter().map(ToString::to_string).collect(),
+        otp: None,
     }
 }
 
@@ -92,7 +101,8 @@ impl Window {
             Some(directory.path().join("gui.toml")),
             activity.clone(),
             handle,
-        );
+        )
+        .with_config_file(Some(directory.path().join("config.toml")));
         let mut window = Self {
             runtime: app
                 .with_state(state)
@@ -710,6 +720,278 @@ fn a_value_changed_on_both_sides_is_replaced_only_on_request() {
     }
 }
 
+const SETUP_KEY: &str = "JBSWY3DPEHPK3PXP";
+const OTHER_SETUP_KEY: &str = "KBSWY3DPEHPK3PXP";
+
+fn otp(key: &str) -> Otp {
+    Otp::parse(key).unwrap()
+}
+
+impl Window {
+    fn saved_otp(&self, password: Option<&str>) -> Option<Otp> {
+        self.saved(password).vault().entries["github"].otp.clone()
+    }
+
+    /// Unlocked, with "github" selected and its codes set up.
+    fn with_codes() -> Self {
+        let mut window = Self::start(Some(Some(PASSWORD)));
+        window.change_outside(|v| v.set_otp("github", otp(SETUP_KEY), false).map(drop));
+        window.type_into("password", PASSWORD);
+        window.click("unlock");
+        window.click("github");
+        window
+    }
+
+    fn is_code(&self, text: &str) -> bool {
+        // The code may have changed since it was copied.
+        let now = SystemTime::now();
+        [now, now - Duration::from_secs(30)]
+            .iter()
+            .any(|at| *otp(SETUP_KEY).code_at(*at).unwrap().code == *text)
+    }
+}
+
+#[test]
+fn two_factor_codes_are_set_up_copied_replaced_and_removed() {
+    let mut window = Window::unlocked();
+    window.click("github");
+    assert!(!window.shows("otp"));
+    window.click("edit");
+    window.click("otp-setup");
+    window.type_into("otp-key", "JBSWY3DPEHPK3PX1");
+    assert!(!window.shows("otp-preview"));
+    window.click("confirm");
+    assert!(window.form_error().contains("setup key"));
+    window.retype("otp-key", "jbsw y3dp ehpk 3pxp");
+    assert!(window.shows("otp-preview"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+    assert_eq!(
+        window.saved_value("github").as_deref(),
+        Some("hunter2-value")
+    );
+
+    assert!(window.shows("otp"));
+    window.click("copy-code");
+    let copied = window.clipboard.text().unwrap();
+    assert!(window.is_code(copied.as_str()));
+    assert!(window.state().copied.as_ref().unwrap().is_code);
+    window.click("lock");
+    assert!(window.clipboard_is_empty());
+
+    window.type_into("password", PASSWORD);
+    window.click("unlock");
+    window.click("github");
+    // Opening the form and changing something else keeps the codes, and never shows the key.
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    let form = window.state().entry_form().unwrap();
+    assert!(form.otp_input.is_empty());
+    assert!(!window.accessible_text().contains(SETUP_KEY));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+
+    // So does backing out of replacing or removing them.
+    window.click("edit");
+    window.click("otp-replace");
+    window.type_into("otp-key", OTHER_SETUP_KEY);
+    window.click("otp-cancel");
+    window.click("otp-remove");
+    window.click("otp-keep");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+
+    window.click("edit");
+    window.click("otp-replace");
+    window.type_into("otp-key", OTHER_SETUP_KEY);
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+    window.click("edit");
+    window.click("otp-remove");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), None);
+    assert!(!window.shows("otp"));
+}
+
+#[test]
+fn an_entry_with_codes_only_copies_the_code() {
+    let mut window = Window::unlocked();
+    window.click("add");
+    window.type_into("entry-key", "codes");
+    window.click("confirm");
+    assert!(window.form_error().contains("empty"));
+    window.click("otp-setup");
+    window.type_into("otp-key", SETUP_KEY);
+    window.click("confirm");
+    assert!(window.shows("otp") && !window.shows("copy") && !window.shows("reveal"));
+    for shortcut in ['c', 't'] {
+        window.state().clear_clipboard(&mut Tx::at(0.0));
+        window.press(Key::Command(shortcut));
+        let copied = window.clipboard.text().unwrap();
+        assert!(window.is_code(copied.as_str()));
+    }
+}
+
+#[test]
+fn a_code_on_screen_is_redrawn_every_second_but_stays_out_of_accessibility() {
+    let mut window = Window::with_codes();
+    assert!(window.next_wake() <= Duration::from_millis(1001));
+    let shown = window.accessible_text();
+    let now = SystemTime::now();
+    for at in [now, now - Duration::from_secs(30)] {
+        let code = otp(SETUP_KEY).code_at(at).unwrap();
+        assert!(!shown.contains(code.code.as_str()) && !shown.contains(code.grouped().as_str()));
+    }
+    std::thread::sleep(window.next_wake());
+    assert!(window.state().tick(&mut Tx::at(0.0)));
+
+    // Nothing to redraw without one.
+    window.click("wifi");
+    window.tick();
+    assert!(window.next_wake() > Duration::from_secs(2));
+}
+
+#[test]
+fn codes_changed_elsewhere_are_kept_unless_the_user_changed_them_too() {
+    let mut window = Window::with_codes();
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    window.change_outside(|v| v.set_otp("github", otp(OTHER_SETUP_KEY), true).map(drop));
+    window.click("confirm");
+    assert!(window.form_error().contains("changed this entry"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+
+    for keep in [false, true] {
+        let mut window = Window::with_codes();
+        window.click("edit");
+        window.click("otp-remove");
+        window.change_outside(|v| v.set_otp("github", otp(OTHER_SETUP_KEY), true).map(drop));
+        window.click("confirm");
+        assert!(window.shows("otp-conflict"));
+        // Pressing Save again is not an answer.
+        window.click("confirm");
+        window.state().save_entry(&mut Tx::at(0.0));
+        assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+
+        window.click(if keep { "keep-my-otp" } else { "use-their-otp" });
+        window.click("confirm");
+        assert!(window.state().open().unwrap().dialog.is_none());
+        let expected = (!keep).then(|| otp(OTHER_SETUP_KEY));
+        assert_eq!(window.saved_otp(Some(PASSWORD)), expected);
+    }
+}
+
+#[test]
+fn unencrypted_vaults_take_setup_keys_only_as_the_preference_says() {
+    let start = |setting: Option<UnencryptedOtp>| {
+        let mut window = Window::start(Some(None));
+        if let Some(setting) = setting {
+            let config = window.directory.path().join("config.toml");
+            Config::set_unencrypted_otp(&config, setting).unwrap();
+        }
+        window.click("github");
+        window.click("edit");
+        window.click("otp-setup");
+        window.type_into("otp-key", SETUP_KEY);
+        window.click("confirm");
+        window
+    };
+
+    let mut window = start(None);
+    assert!(window.shows("otp-question"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(None), None);
+    // Backing out withdraws the question, so the rest can be saved.
+    window.click("otp-cancel");
+    assert!(!window.shows("otp-question"));
+    window.click("confirm");
+    assert!(window.state().open().unwrap().dialog.is_none());
+    assert_eq!(window.saved_otp(None), None);
+
+    let mut window = start(None);
+    window.click("store-unencrypted");
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+    // Changing something else later does not ask again.
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    window.click("confirm");
+    assert!(window.state().open().unwrap().dialog.is_none());
+
+    let window = start(Some(UnencryptedOtp::Allow));
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+
+    let mut window = start(Some(UnencryptedOtp::Refuse));
+    assert!(window.form_error().contains("not encrypted"));
+    assert_eq!(window.saved_otp(None), None);
+}
+
+/// The form is at its tallest here, and the window as small as it gets.
+#[test]
+fn the_tallest_form_can_be_used_in_the_smallest_window() {
+    let mut window = Window::start(Some(None));
+    window.runtime.set_viewport((760.0, 480.0), 1.0);
+    window.settle();
+    window.click("github");
+    window.click("edit");
+    window.click("generator");
+    window.click("otp-setup");
+    window.type_into("otp-key", SETUP_KEY);
+    window.state().save_entry(&mut Tx::at(0.0));
+    window.settle();
+    for button in ["store-unencrypted", "cancel", "confirm"] {
+        let ([_, y, _, height], _) = window.runtime.presented(button).unwrap();
+        assert!(y > 0.0 && y + height < 480.0, "{button} is cut off");
+    }
+    window.click("store-unencrypted");
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+}
+
+#[test]
+fn removing_encryption_follows_the_preference_when_there_are_codes() {
+    let mut window = Window::with_codes();
+    window.click("preferences");
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    window.settle();
+    window.click("remove-encryption");
+    window.type_into("current-password", PASSWORD);
+    window.click("confirm");
+    assert!(window.shows("error"));
+    window.saved(Some(PASSWORD));
+
+    window.state().set_unencrypted_otp(UnencryptedOtp::Confirm);
+    window.click("confirm");
+    assert_eq!(
+        VaultStatus::of(&window.path()).unwrap(),
+        VaultStatus::Plaintext
+    );
+}
+
+#[test]
+fn the_shared_preference_is_kept_in_the_configuration_of_the_cli() {
+    let mut window = Window::unlocked();
+    let config = window.directory.path().join("config.toml");
+    std::fs::write(&config, "# Mine\n[default]\npath = 'x'\n").unwrap();
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with("# Mine\n[default]\npath = 'x'\n"));
+    assert_eq!(
+        Config::unencrypted_otp(&config).unwrap(),
+        UnencryptedOtp::Refuse
+    );
+
+    // Changed by hand while the app runs.
+    std::fs::write(&config, "[otp]\nunencrypted = 'allow'").unwrap();
+    window.click("preferences");
+    assert_eq!(window.state().unencrypted_otp, UnencryptedOtp::Allow);
+
+    std::fs::write(&config, "not toml").unwrap();
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    assert_eq!(window.state().unencrypted_otp, UnencryptedOtp::Allow);
+    assert!(window.state().notice.as_ref().unwrap().is_error);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "not toml");
+}
+
 #[test]
 fn an_entry_deleted_elsewhere_comes_back_only_on_request() {
     let mut window = Window::unlocked();
@@ -1064,11 +1346,16 @@ fn development_builds_stay_away_from_the_users_files() {
     // Trying again after a failure asks once more, and must not switch vaults.
     assert_eq!(find_vault().unwrap(), vault);
     std::fs::remove_dir(directory).unwrap();
+    assert_eq!(config_file(None, true), None);
 
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.toml");
     let vault = directory.path().join("elsewhere.dat");
     std::fs::write(&config, format!("[default]\npath = '{}'", vault.display())).unwrap();
+    assert_eq!(
+        config_file(Some(config.clone()), true),
+        Some(config.clone())
+    );
     let (find_vault, settings) = files(Some(config.clone()), true);
     assert_eq!((find_vault().unwrap(), settings), (vault.clone(), None));
 
@@ -1324,4 +1611,287 @@ fn arrow_keys_move_through_the_entry_list() {
     window.click(&keys[0]);
     window.press(Key::Down);
     assert!(window.state().open().unwrap().revealed_until.is_none());
+}
+
+/// A QR code for `SETUP_KEY`.
+const SETUP_PICTURE: &[u8] = include_bytes!("../../tests/fixtures/setup-code.png");
+
+impl Window {
+    /// The entry form of "github", asking for a setup key.
+    fn entering_a_key(mut self) -> Self {
+        self.runtime.click("github");
+        self.settle();
+        self.click("edit");
+        self.click("otp-setup");
+        self
+    }
+
+    fn picture(&self, name: &str, contents: &[u8]) -> PathBuf {
+        let path = self.directory.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn drop_on_form(&mut self, paths: Vec<PathBuf>) {
+        let ([x, y, width, height], _) = self.runtime.presented("otp-entry").unwrap();
+        let middle = (x + width / 2.0, y + height / 2.0);
+        self.runtime.drop_files(paths, Some(middle));
+        self.settle();
+    }
+
+    fn copy_picture(&self) {
+        let image = clipboard::ClipboardImage::from_png(SETUP_PICTURE).unwrap();
+        self.clipboard
+            .set_content(rune::ClipboardContent::default().with_image(image));
+    }
+
+    fn assert_scanned_and_save(&mut self) {
+        assert_eq!(self.form_error(), "");
+        assert!(self.shows("otp-preview") && !self.shows("otp-key"));
+        assert!(!self.accessible_text().contains(SETUP_KEY));
+        self.click("confirm");
+        assert_eq!(self.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+    }
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_chosen_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.click("otp-picture");
+    let (_, options) = window.runtime.file_dialog().unwrap();
+    assert!(!options.add_to_recent);
+    window.runtime.resolve_file_dialog(None).unwrap();
+    window.settle();
+    assert!(window.shows("otp-key"));
+
+    window.click("otp-picture");
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.runtime.resolve_file_dialog(Some(picture)).unwrap();
+    window.settle();
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_picture_chosen_too_late_is_ignored() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.click("otp-picture");
+    window.state().close_dialog();
+    window.settle();
+    window.click("wifi");
+    window.click("edit");
+    window.click("otp-setup");
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.runtime.resolve_file_dialog(Some(picture)).unwrap();
+    window.settle();
+    assert!(window.shows("otp-key") && !window.shows("otp-preview"));
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_dropped_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    let junk = window.picture("junk.png", b"not a picture");
+    window.drop_on_form(vec![junk.clone()]);
+    assert!(window.form_error().contains("not a PNG"));
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window.drop_on_form(vec![junk, picture.clone()]);
+    assert!(window.form_error().contains("one picture"));
+    window.drop_on_form(vec![picture]);
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_setup_key_is_read_from_a_copied_picture() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.clipboard.set_text("just text");
+    window.click("otp-paste");
+    assert!(window.form_error().contains("no picture"));
+    window.copy_picture();
+    window.click("otp-paste");
+    window.assert_scanned_and_save();
+
+    // Pasting it into the field works as well, and so does a file copied in a file manager.
+    let mut window = Window::unlocked().entering_a_key();
+    window.copy_picture();
+    window.click("otp-key");
+    window.press(Key::Command('v'));
+    window.assert_scanned_and_save();
+
+    let mut window = Window::unlocked().entering_a_key();
+    let picture = window.picture("code.png", SETUP_PICTURE);
+    window
+        .clipboard
+        .set_content(rune::ClipboardContent::default().with_files([picture]));
+    window.click("otp-paste");
+    window.assert_scanned_and_save();
+}
+
+#[test]
+fn a_scanned_key_can_be_taken_back() {
+    let mut window = Window::unlocked().entering_a_key();
+    window.copy_picture();
+    window.click("otp-paste");
+    window.click("otp-again");
+    assert!(window.shows("otp-key") && !window.shows("otp-preview"));
+    window.click("otp-paste");
+    window.click("otp-cancel");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), None);
+}
+
+/// Cameras that send what the test tells them to.
+#[derive(Clone, Default)]
+struct FakeCamera {
+    on_event: Arc<Mutex<Option<OnScanEvent>>>,
+    /// The one that is on.
+    on: Arc<Mutex<Option<String>>>,
+}
+
+struct TurnsOff(FakeCamera, String);
+
+impl Drop for TurnsOff {
+    fn drop(&mut self) {
+        // Another one may have been turned on since.
+        self.0.on.lock().unwrap().take_if(|on| *on == self.1);
+    }
+}
+
+impl FakeCamera {
+    fn cameras(&self, names: &'static [&str]) -> Cameras {
+        let fake = self.clone();
+        Cameras {
+            list: Box::new(|| {
+                let camera = |name: &&str| CameraInfo {
+                    id: name.to_string(),
+                    name: name.to_string(),
+                };
+                names.iter().map(camera).collect()
+            }),
+            start: Box::new(move |id, on_event| {
+                *fake.on_event.lock().unwrap() = Some(on_event);
+                *fake.on.lock().unwrap() = Some(id.clone());
+                Ok(Box::new(TurnsOff(fake.clone(), id)))
+            }),
+        }
+    }
+
+    fn send(&self, event: ScanEvent) {
+        self.on_event.lock().unwrap().as_mut().unwrap()(event);
+    }
+
+    fn is_on(&self) -> bool {
+        self.on.lock().unwrap().is_some()
+    }
+}
+
+fn scanning(names: &'static [&str]) -> (Window, FakeCamera) {
+    let fake = FakeCamera::default();
+    // Events come from another thread, as in the real app.
+    let mut window = Window::unlocked_threaded();
+    window.state().set_cameras(fake.cameras(names));
+    let mut window = window.entering_a_key();
+    window.click("otp-camera");
+    (window, fake)
+}
+
+fn frame() -> ScanEvent {
+    let (width, height) = (64, 36);
+    ScanEvent::Frame(Frame {
+        width,
+        height,
+        rgb: vec![90; width * height * 3].into(),
+    })
+}
+
+fn camera_problem(state: &mut State) -> Option<String> {
+    let form = state.entry_form().unwrap();
+    form.camera.as_ref().unwrap().problem.clone()
+}
+
+#[test]
+fn a_setup_key_is_scanned_with_the_camera() {
+    let (mut window, fake) = scanning(&["front"]);
+    assert!(fake.is_on() && window.shows("camera"));
+    assert!(!window.shows("camera-next"));
+    fake.send(frame());
+    wait_for(&mut window, |state| {
+        let form = state.entry_form().unwrap();
+        form.camera.as_ref().is_some_and(|camera| camera.started)
+    });
+    let form = window.state().entry_form().unwrap();
+    assert_eq!(form.camera.as_ref().unwrap().pixels.size(), (640, 360));
+
+    // Saving now would forget the codes.
+    window.state().save_entry(&mut Tx::at(0.0));
+    assert!(window.shows("camera"));
+
+    fake.send(ScanEvent::Rejected(QrError::OtherCode));
+    wait_for(&mut window, |state| camera_problem(state).is_some());
+    assert!(fake.is_on());
+
+    // The picture stays for a moment, with a word on what happened.
+    let camera = fake.clone();
+    let scan = std::thread::spawn(move || camera.send(ScanEvent::Found(otp(SETUP_KEY))));
+    wait_for(&mut window, |state| {
+        let form = state.entry_form().unwrap();
+        form.camera.as_ref().is_some_and(|camera| camera.found)
+    });
+    window.settle();
+    assert!(window.shows("camera") && window.accessible_text().contains("Found the QR code."));
+    wait_for(&mut window, |state| {
+        state.entry_form().unwrap().otp_scanned.is_some()
+    });
+    scan.join().unwrap();
+    assert!(!fake.is_on());
+    window.settle();
+    assert!(window.shows("otp-preview") && !window.shows("camera"));
+    window.runtime.click("confirm");
+    wait_for(&mut window, |state| state.open().unwrap().dialog.is_none());
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+}
+
+#[test]
+fn the_camera_goes_off_with_whatever_showed_it() {
+    let ways: [fn(&mut Window); 4] = [
+        |window| window.click("camera-stop"),
+        |window| window.click("cancel"),
+        |window| window.power(PowerEvent::ScreenLocked),
+        |window| window.press(Key::Command('l')),
+    ];
+    for turn_off in ways {
+        let (mut window, fake) = scanning(&["front"]);
+        assert!(fake.is_on());
+        turn_off(&mut window);
+        assert!(!fake.is_on());
+        // What it still had to say comes too late.
+        fake.send(ScanEvent::Found(otp(SETUP_KEY)));
+        window.settle();
+        if let Some(form) = window.state().entry_form() {
+            assert!(form.otp_scanned.is_none());
+        }
+    }
+}
+
+#[test]
+fn another_camera_can_be_used() {
+    let (mut window, fake) = scanning(&["front", "back"]);
+    for expected in ["back", "front"] {
+        window.click("camera-next");
+        assert_eq!(fake.on.lock().unwrap().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn a_missing_or_failing_camera_leaves_the_other_ways() {
+    let (mut window, _) = scanning(&[]);
+    assert!(window.form_error().contains("No camera"));
+    assert!(window.shows("otp-key"));
+
+    let (mut window, fake) = scanning(&["front"]);
+    fake.send(ScanEvent::Failed(CameraError::Busy));
+    wait_for(&mut window, |state| {
+        state.entry_form().unwrap().camera.is_none()
+    });
+    assert!(!fake.is_on() && window.form_error().contains("Another program"));
+    window.settle();
+    assert!(window.shows("otp-key"));
 }

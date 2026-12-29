@@ -7,21 +7,28 @@
 
 use crate::settings::Settings;
 use keyrex::backup::plaintext_recovery_copies;
-use keyrex::config::ConfigError;
+use keyrex::camera::{self, CameraInfo, Frame, ScanEvent};
+use keyrex::config::{Config, ConfigError, UnencryptedOtp};
 use keyrex::crypto::{CryptoError, UnlockThrottle, validate_password_strength};
 use keyrex::generator::PasswordRecipe;
+use keyrex::otp::{Otp, OtpError};
+use keyrex::qr::{self, QrError};
 use keyrex::unlocked::{UnlockedVault, VaultStatus};
 use keyrex::vault::{Entry, Vault, VaultError};
 use rune::edit::SecretInput;
-use rune::{AppHandle, Key, KeyEvent, SecretCopy, SecretState, TextEdit, Tx, WakeKey};
-use secrecy::SecretString;
+use rune::{
+    AppHandle, ClipboardContent, FileDialogOptions, Key, KeyEvent, Pixels, SecretCopy, SecretState,
+    TextEdit, Tx, WakeKey,
+};
+use secrecy::{ExposeSecret, SecretString};
+use std::any::Any;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a revealed value stays on screen.
 pub const REVEAL_FOR: Duration = Duration::from_secs(30);
@@ -30,6 +37,7 @@ const TICK: WakeKey = WakeKey::new(1);
 /// Only true once the latest version really is loaded.
 const CHANGED_OUTSIDE: &str = "Another program changed the vault, so nothing was saved. The latest version is now loaded. Check your change and save it again.";
 const ENTRY_CHANGED_OUTSIDE: &str = "Another program changed this entry, so nothing was saved. What you had not changed yourself now shows the latest version. Check it and save again.";
+const UNENCRYPTED_OTP_REFUSED: &str = "This vault is not encrypted, and your preferences do not allow two-factor keys in it. Encrypt the vault first.";
 pub const NOT_SAVED: &str =
     "The last change could not be saved. Open the vault again to see what it contains.";
 /// Longer than any save should take, but not so long that it holds up a shutdown for good.
@@ -84,6 +92,74 @@ impl Deadline {
 
 /// Finds the vault file. Asked again after a failure, as the configuration may be repaired by then.
 pub type FindVault = Box<dyn Fn() -> Result<PathBuf, ConfigError>>;
+
+/// Hears from a running camera, on the camera's own thread.
+pub type OnScanEvent = Box<dyn FnMut(ScanEvent) + Send>;
+
+/// Keeps a camera on until it is dropped.
+pub type Running = Box<dyn Any>;
+type StartCamera = dyn Fn(String, OnScanEvent) -> std::io::Result<Running>;
+
+/// How to reach the computer's cameras. Tests and rendered scenes have none, so they can never
+/// turn on a real one.
+pub struct Cameras {
+    pub list: Box<dyn Fn() -> Vec<CameraInfo>>,
+    /// Turns on the camera with this id.
+    pub start: Box<StartCamera>,
+}
+
+impl Default for Cameras {
+    fn default() -> Self {
+        Self {
+            list: Box::new(Vec::new),
+            start: Box::new(|_, _| Err(std::io::ErrorKind::Unsupported.into())),
+        }
+    }
+}
+
+impl Cameras {
+    pub fn real() -> Self {
+        Self {
+            list: Box::new(camera::list),
+            start: Box::new(|id, on_event| Ok(Box::new(camera::start(Some(id), on_event)?))),
+        }
+    }
+}
+
+/// The picture is shown smaller than this, so more pixels would only cost time.
+const CAMERA_VIEW: (usize, usize) = (640, 480);
+/// How long the picture stays after the code was found: enough to notice.
+const FOUND_FOR: Duration = Duration::from_millis(600);
+pub const PICTURE_TYPES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+
+/// A camera looking for a QR code. Dropping this turns it off.
+pub struct CameraView {
+    /// Tells its events from those of a camera that was turned off already.
+    id: u64,
+    pub pixels: Pixels,
+    /// Whether there is a picture yet.
+    pub started: bool,
+    /// Whether it has read the code, which is shown for a moment.
+    pub found: bool,
+    /// Why the last code it saw cannot be used.
+    pub problem: Option<String>,
+    cameras: Vec<CameraInfo>,
+    current: usize,
+    _running: Running,
+}
+
+impl CameraView {
+    pub fn has_alternative(&self) -> bool {
+        self.cameras.len() > 1
+    }
+}
+
+/// A setup key read from a QR code. It is not shown, only the code it makes.
+pub struct Scanned {
+    pub otp: Otp,
+    /// It came from a picture, which the user should delete.
+    pub from_picture: bool,
+}
 
 /// When the user last touched the window.
 #[derive(Clone)]
@@ -190,6 +266,19 @@ pub struct EntryForm {
     pub value: SecretInput,
     pub tags: BTreeSet<String>,
     pub new_tag: TextEdit,
+    /// The two-factor codes the entry will have, unless a new setup key is typed.
+    pub otp: Option<Otp>,
+    /// A new setup key or link. One that is already saved is never shown again.
+    pub otp_input: SecretInput,
+    pub otp_open: bool,
+    /// Takes the place of `otp_input`.
+    pub otp_scanned: Option<Scanned>,
+    pub camera: Option<CameraView>,
+    /// Another program changed the codes, and so did the user. Saving waits for a decision.
+    pub otp_conflict: bool,
+    /// Asking whether the setup key may be stored unencrypted. Saving waits for the answer.
+    pub otp_question: bool,
+    otp_unencrypted_accepted: bool,
     pub recipe: PasswordRecipe,
     pub generator_open: bool,
     pub error: Option<String>,
@@ -237,6 +326,8 @@ pub struct Notice {
 
 pub struct Copied {
     pub key: String,
+    /// The entry's two-factor code rather than its value.
+    pub is_code: bool,
     pub until: Deadline,
     copy: SecretCopy,
 }
@@ -271,10 +362,18 @@ pub struct State {
     pub warning: WarningCard,
     find_vault: FindVault,
     settings_path: Option<PathBuf>,
+    /// keyrex's own configuration, shared with the CLI.
+    config_file: Option<PathBuf>,
+    /// What that configuration says, as last read.
+    pub unencrypted_otp: UnencryptedOtp,
     activity: Activity,
     handle: Option<AppHandle<State>>,
+    cameras: Cameras,
+    /// How many times a camera was turned on.
+    scans: u64,
     /// The countdowns as last drawn, so the screen is redrawn once a second, not per frame.
-    countdowns: [u64; 2],
+    /// The last one is the clock itself, while a two-factor code that depends on it is shown.
+    countdowns: [u64; 3],
     epoch: u64,
     /// Vault writes in flight, counted across locks so closing can wait for them.
     writes: usize,
@@ -442,6 +541,14 @@ impl EntryForm {
                 .multiline(),
             tags: entry.map(|entry| entry.tags.clone()).unwrap_or_default(),
             new_tag: TextEdit::default(),
+            otp: entry.and_then(|entry| entry.otp.clone()),
+            otp_input: SecretInput::empty(),
+            otp_open: false,
+            otp_scanned: None,
+            camera: None,
+            otp_conflict: false,
+            otp_question: false,
+            otp_unencrypted_accepted: false,
             recipe: PasswordRecipe::default(),
             generator_open: false,
             error: None,
@@ -465,11 +572,55 @@ impl EntryForm {
         }
     }
 
-    fn entry(&self) -> Entry {
+    /// The codes the entry gets if it is saved now.
+    pub fn chosen_otp(&self) -> Result<Option<Otp>, OtpError> {
+        if let Some(scanned) = &self.otp_scanned {
+            Ok(Some(scanned.otp.clone()))
+        } else if self.otp_input.is_empty() {
+            Ok(self.otp.clone())
+        } else {
+            self.otp_input.expose_secret(Otp::parse).map(Some)
+        }
+    }
+
+    /// Forget a setup key that was entered but not saved, and turn the camera off.
+    fn clear_otp_input(&mut self) {
+        self.otp_input.clear_and_hide();
+        self.otp_scanned = None;
+        self.camera = None;
+    }
+
+    /// Start over with entering a setup key.
+    pub fn open_otp(&mut self) {
+        self.clear_otp_input();
+        self.otp_open = true;
+        self.otp_question = false;
+        self.error = None;
+    }
+
+    /// Stop entering a setup key and use `otp` instead.
+    pub fn set_otp(&mut self, otp: Option<Otp>) {
+        self.otp = otp;
+        self.clear_otp_input();
+        self.otp_open = false;
+        self.otp_question = false;
+    }
+
+    /// Whether saving has to wait for an answer.
+    pub fn is_blocked(&self) -> bool {
+        self.conflict.is_some()
+            || self.otp_conflict
+            || self.otp_question
+            // Saving now would leave out the codes the user is about to add.
+            || self.camera.is_some()
+    }
+
+    fn entry(&self, otp: Option<Otp>) -> Entry {
         Entry {
             key: self.entry_key().to_owned(),
             value: self.value.expose_secret(str::to_owned),
             tags: self.tags.clone(),
+            otp,
         }
     }
 
@@ -495,6 +646,21 @@ impl EntryForm {
                         self.value.replace_str(&new.value);
                     } else {
                         self.conflict = Some(Conflict::Value);
+                        self.error = None;
+                    }
+                }
+                if new.otp != old.otp {
+                    let mine = self.chosen_otp();
+                    if mine.as_ref() == Ok(&old.otp) || mine.as_ref() == Ok(&new.otp) {
+                        let otp = new.otp.clone();
+                        // Not `set_otp`: `old` still borrows the form.
+                        self.otp = otp;
+                        self.otp_input.clear_and_hide();
+                        self.otp_scanned = None;
+                        self.camera = None;
+                        self.otp_open = false;
+                    } else {
+                        self.otp_conflict = true;
                         self.error = None;
                     }
                 }
@@ -560,9 +726,13 @@ impl State {
             warning: WarningCard::default(),
             find_vault,
             settings_path,
+            config_file: None,
+            unencrypted_otp: UnencryptedOtp::default(),
             activity,
             handle,
-            countdowns: [0; 2],
+            cameras: Cameras::default(),
+            scans: 0,
+            countdowns: [0; 3],
             epoch: 0,
             writes: 0,
             close_when_saved: false,
@@ -593,6 +763,21 @@ impl State {
             Err(error) => state.config_failed(&error),
         }
         state
+    }
+
+    /// Read and change the settings shared with the CLI in this file.
+    pub fn with_config_file(mut self, file: Option<PathBuf>) -> Self {
+        self.config_file = file;
+        self
+    }
+
+    pub fn with_cameras(mut self, cameras: Cameras) -> Self {
+        self.set_cameras(cameras);
+        self
+    }
+
+    pub fn set_cameras(&mut self, cameras: Cameras) {
+        self.cameras = cameras;
     }
 
     fn config_failed(&mut self, error: &ConfigError) {
@@ -1049,16 +1234,31 @@ impl State {
         let Some(form) = self.entry_form() else {
             return;
         };
-        if form.conflict.is_some() {
+        if form.is_blocked() {
             return;
         }
         form.add_tag();
         form.error = None;
-        let entry = form.entry();
+        let otp = match form.chosen_otp() {
+            Ok(otp) => otp,
+            Err(error) => {
+                form.error = Some(format!("{error}."));
+                return;
+            }
+        };
+        let entry = form.entry(otp);
         if let Err(error) = entry.validate() {
             form.error = Some(describe(&error));
             return;
         }
+        let had = form.original.as_ref().and_then(|entry| entry.otp.as_ref());
+        let adds_otp = entry.otp.is_some() && entry.otp.as_ref() != had;
+        if adds_otp && !self.may_store_otp() {
+            return;
+        }
+        let Some(form) = self.entry_form() else {
+            return;
+        };
         let original = form.original.as_ref().map(|entry| entry.key.clone());
         let key = entry.key.clone();
         self.edit(
@@ -1082,6 +1282,49 @@ impl State {
                 state.inform("Saved.", tx);
             },
         );
+    }
+
+    /// Whether the open form may save a new setup key in this vault. If not, the form says why
+    /// or asks.
+    fn may_store_otp(&mut self) -> bool {
+        if self.open().is_none_or(|open| open.vault.is_encrypted()) {
+            return true;
+        }
+        let setting = self.read_unencrypted_otp();
+        let Some(form) = self.entry_form() else {
+            return false;
+        };
+        match setting {
+            Ok(UnencryptedOtp::Allow) => return true,
+            Ok(UnencryptedOtp::Confirm) if form.otp_unencrypted_accepted => return true,
+            Ok(UnencryptedOtp::Confirm) => form.otp_question = true,
+            Ok(UnencryptedOtp::Refuse) => form.error = Some(UNENCRYPTED_OTP_REFUSED.into()),
+            Err(error) => {
+                form.error = Some(format!(
+                    "The keyrex configuration could not be read: {error}"
+                ));
+            }
+        }
+        false
+    }
+
+    pub fn store_otp_unencrypted(&mut self, tx: &mut Tx) {
+        if let Some(form) = self.entry_form() {
+            form.otp_question = false;
+            form.otp_unencrypted_accepted = true;
+        }
+        self.save_entry(tx);
+    }
+
+    /// Settle a conflict over the two-factor codes. Nothing is written before they press Save.
+    pub fn settle_otp(&mut self, keep_mine: bool, tx: &mut Tx) {
+        if let Some(form) = self.entry_form() {
+            if !keep_mine {
+                form.set_otp(form.original.as_ref().and_then(|entry| entry.otp.clone()));
+            }
+            form.otp_conflict = false;
+            tx.focus("entry-key", false);
+        }
     }
 
     /// Settle a conflict in the user's favor. Nothing is written before they press Save.
@@ -1195,6 +1438,26 @@ impl State {
             return;
         };
         let task = form.task;
+        if task == PasswordTask::Remove
+            && self.open().is_some_and(|open| open.vault.vault().has_otp())
+        {
+            let refusal = match self.read_unencrypted_otp() {
+                Ok(UnencryptedOtp::Refuse) => Some(
+                    "The vault holds two-factor keys, and your preferences do not allow storing them unencrypted.".into(),
+                ),
+                Ok(_) => None,
+                Err(error) => Some(format!(
+                    "The keyrex configuration could not be read: {error}"
+                )),
+            };
+            if refusal.is_some() {
+                self.password_form().unwrap().error = refusal;
+                return;
+            }
+        }
+        let Some(form) = self.password_form() else {
+            return;
+        };
         if task != PasswordTask::Remove
             && let Err(message) = check_new_password(&form.new, &form.confirm)
         {
@@ -1263,6 +1526,206 @@ impl State {
     }
 }
 
+// Reading a setup key from a QR code.
+impl State {
+    /// Turn on the first camera, or the one after the camera that is on.
+    pub fn scan(&mut self, tx: &mut Tx) {
+        let Some(form) = self.entry_form().filter(|form| form.otp_open) else {
+            return;
+        };
+        let next = form.camera.take().map_or(0, |camera| camera.current + 1);
+        form.open_otp();
+        let cameras = (self.cameras.list)();
+        if cameras.is_empty() {
+            return self.report("No camera was found.".into());
+        }
+        let current = next % cameras.len();
+
+        self.scans += 1;
+        let id = self.scans;
+        let pixels = Pixels::new();
+        let (handle, picture) = (self.handle.clone(), pixels.clone());
+        let mut last = None;
+        let on_event = Box::new(move |event| {
+            // Redraws the picture alone. The rest of the window has not changed.
+            let show = |small: &Frame| {
+                picture.set(small.width as u32, small.height as u32, small.rgba());
+            };
+            if let ScanEvent::Frame(frame) = &event {
+                let (width, height) = frame.fit(CAMERA_VIEW.0, CAMERA_VIEW.1);
+                let mut small = frame.preview(width, height);
+                small.mark(false);
+                show(&small);
+                if last.replace(small).is_some() {
+                    return;
+                }
+            }
+            if let (ScanEvent::Found(_), Some(small), Some(handle)) = (&event, &mut last, &handle) {
+                small.mark(true);
+                show(small);
+                handle.update(move |state: &mut State, _| state.scan_found(id));
+                // On the camera's thread, which has nothing left to do: the camera is off.
+                std::thread::sleep(FOUND_FOR);
+            }
+            if let Some(handle) = &handle {
+                handle.update(move |state: &mut State, tx| state.scan_event(id, event, tx));
+            }
+        });
+        let running = (self.cameras.start)(cameras[current].id.clone(), on_event);
+        match running {
+            Ok(running) => {
+                if let Some(form) = self.entry_form() {
+                    form.camera = Some(CameraView {
+                        id,
+                        pixels,
+                        started: false,
+                        found: false,
+                        problem: None,
+                        cameras,
+                        current,
+                        _running: running,
+                    });
+                }
+                tx.focus_when_shown("camera-stop", false);
+            }
+            Err(error) => self.report(format!("The camera could not be started: {error}.")),
+        }
+    }
+
+    fn scan_found(&mut self, id: u64) {
+        let camera = self.entry_form().and_then(|form| form.camera.as_mut());
+        if let Some(camera) = camera.filter(|camera| camera.id == id) {
+            camera.found = true;
+        }
+    }
+
+    pub fn scan_event(&mut self, id: u64, event: ScanEvent, tx: &mut Tx) {
+        let Some(form) = self.entry_form() else {
+            return;
+        };
+        let Some(camera) = form.camera.as_mut().filter(|camera| camera.id == id) else {
+            return;
+        };
+        match event {
+            ScanEvent::Frame(_) => camera.started = true,
+            ScanEvent::Rejected(error) => camera.problem = Some(format!("{error}.")),
+            ScanEvent::Found(otp) => self.scanned(otp, false, tx),
+            ScanEvent::Failed(error) => {
+                form.camera = None;
+                form.error = Some(format!("{error}."));
+            }
+        }
+    }
+
+    fn scanned(&mut self, otp: Otp, from_picture: bool, tx: &mut Tx) {
+        let Some(form) = self.entry_form() else {
+            return;
+        };
+        form.open_otp();
+        form.otp_scanned = Some(Scanned { otp, from_picture });
+        let next = if form.key.text.trim().is_empty() {
+            "entry-key"
+        } else {
+            "confirm"
+        };
+        tx.focus_when_shown(next, false);
+        self.schedule(tx);
+    }
+
+    /// The form a picture is meant for, as answers may come after it was closed.
+    fn picture_target(&mut self) -> Option<(u64, Option<String>)> {
+        let epoch = self.epoch;
+        let form = self.entry_form().filter(|form| form.otp_open)?;
+        let key = form.original.as_ref().map(|entry| entry.key.clone());
+        Some((epoch, key))
+    }
+
+    pub fn choose_picture(&mut self, tx: &mut Tx) {
+        let Some(target) = self.picture_target() else {
+            return;
+        };
+        let options = FileDialogOptions {
+            title: "Choose a picture of the QR code".into(),
+            // It holds a secret, so it should not turn up in lists of recent files.
+            add_to_recent: false,
+            ..FileDialogOptions::default()
+        }
+        .filter("Pictures", &PICTURE_TYPES);
+        tx.open_file(options, move |state: &mut State, answer, tx| {
+            if state.picture_target().as_ref() != Some(&target) {
+                return;
+            }
+            match answer {
+                Ok(Some(path)) => state.read_picture(tx, move || qr::read_file(&path)),
+                Ok(None) => {}
+                Err(error) => state.report(format!("The file dialog could not open: {error}.")),
+            }
+        });
+    }
+
+    pub fn drop_pictures(&mut self, paths: &[PathBuf], tx: &mut Tx) {
+        match paths {
+            [path] => {
+                let path = path.clone();
+                self.read_picture(tx, move || qr::read_file(&path));
+            }
+            _ => self.report("Drop one picture at a time.".into()),
+        }
+    }
+
+    pub fn paste_picture(&mut self, tx: &mut Tx) {
+        let Some(target) = self.picture_target() else {
+            return;
+        };
+        tx.read_clipboard(move |state: &mut State, content, tx| {
+            if state.picture_target().as_ref() == Some(&target) && !state.paste_content(content, tx)
+            {
+                state.report("There is no picture on the clipboard.".into());
+            }
+        });
+    }
+
+    /// Whether there was a picture to read.
+    pub fn paste_content(&mut self, content: &ClipboardContent, tx: &mut Tx) -> bool {
+        if let Some(image) = content.image() {
+            let image = image.clone();
+            self.read_picture(tx, move || qr::read_bytes(image.png()));
+        } else if let [path] = content.files() {
+            // Copied in a file manager.
+            let path = path.clone();
+            self.read_picture(tx, move || qr::read_file(&path));
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn read_picture(
+        &mut self,
+        tx: &mut Tx,
+        read: impl FnOnce() -> Result<Otp, QrError> + Send + 'static,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(form) = self.entry_form().filter(|form| form.otp_open) else {
+            return;
+        };
+        form.open_otp();
+        self.run(
+            "Reading the picture…",
+            Access::Read,
+            tx,
+            move || Ok(read()),
+            |state, result, tx| match result {
+                Ok(Ok(otp)) => state.scanned(otp, true, tx),
+                Ok(Err(error)) => state.report(format!("{error}.")),
+                Err(error) => state.report(describe(&error)),
+            },
+        );
+    }
+}
+
 // Looking at the vault.
 impl State {
     pub fn select(&mut self, key: &str) {
@@ -1310,14 +1773,42 @@ impl State {
 
     /// Copy the selected value without showing it.
     pub fn copy_selected(&mut self, tx: &mut Tx) {
-        let clear_after = self.settings.clear_clipboard();
         let Some(entry) = self.open().and_then(OpenVault::selected_entry) else {
             return;
         };
+        if entry.value.is_empty() {
+            return self.copy_code(tx);
+        }
+        let (key, value) = (entry.key.clone(), SecretString::from(entry.value.as_str()));
+        self.copy(key, false, &value, tx);
+    }
+
+    /// Copy the selected entry's current two-factor code.
+    pub fn copy_code(&mut self, tx: &mut Tx) {
+        let Some(entry) = self.open().and_then(OpenVault::selected_entry) else {
+            return;
+        };
+        let Some(otp) = &entry.otp else { return };
+        let key = entry.key.clone();
+        match otp.code_at(SystemTime::now()) {
+            Ok(code) => {
+                let code = SecretString::from(code.code.as_str());
+                self.copy(key, true, &code, tx);
+            }
+            Err(error) => {
+                self.warn(format!("{error}."));
+                self.schedule(tx);
+            }
+        }
+    }
+
+    fn copy(&mut self, key: String, is_code: bool, secret: &SecretString, tx: &mut Tx) {
+        let clear_after = self.settings.clear_clipboard();
         self.copied = Some(Copied {
-            key: entry.key.clone(),
+            key,
+            is_code,
             until: Deadline::after(clear_after),
-            copy: tx.copy_secret(entry.value.as_str(), clear_after),
+            copy: tx.copy_secret(secret.expose_secret(), clear_after),
         });
         self.record_access();
         self.schedule(tx);
@@ -1413,6 +1904,12 @@ impl State {
     }
 
     pub fn show_preferences(&mut self, tx: &mut Tx) {
+        // The CLI or an editor may have changed it.
+        if let Err(error) = self.read_unencrypted_otp() {
+            self.warn(format!(
+                "The keyrex configuration could not be read: {error}"
+            ));
+        }
         self.show_dialog(Dialog::Preferences, "preferences-done", tx);
     }
 
@@ -1462,6 +1959,23 @@ impl State {
     pub fn set_clear_clipboard(&mut self, seconds: u64) {
         self.settings.clear_clipboard_seconds = seconds;
         self.save_settings();
+    }
+
+    fn read_unencrypted_otp(&mut self) -> Result<UnencryptedOtp, ConfigError> {
+        if let Some(file) = &self.config_file {
+            self.unencrypted_otp = Config::unencrypted_otp(file)?;
+        }
+        Ok(self.unencrypted_otp)
+    }
+
+    /// Kept in keyrex's configuration, so that the CLI follows it too.
+    pub fn set_unencrypted_otp(&mut self, setting: UnencryptedOtp) {
+        if let Some(file) = &self.config_file
+            && let Err(error) = Config::set_unencrypted_otp(file, setting)
+        {
+            return self.warn(format!("Preferences could not be saved: {error}"));
+        }
+        self.unencrypted_otp = setting;
     }
 
     fn save_settings(&mut self) {
@@ -1569,10 +2083,25 @@ impl State {
                 .map_or(Duration::ZERO, |copied| copied.until.left(now)),
         ]
         .map(seconds);
+        let clock = if self.shows_code() {
+            now.wall.duration_since(UNIX_EPOCH).unwrap_or_default()
+        } else {
+            Duration::ZERO
+        };
+        let countdowns = [countdowns[0], countdowns[1], clock.as_secs()];
         changed |= countdowns != self.countdowns;
         self.countdowns = countdowns;
         self.schedule(tx);
         changed
+    }
+
+    /// Whether a two-factor code, which changes with the clock, may be on screen.
+    fn shows_code(&self) -> bool {
+        self.open().is_some_and(|open| {
+            open.selected_entry()
+                .is_some_and(|entry| entry.otp.is_some())
+                || matches!(&open.dialog, Some(Dialog::Entry(form)) if form.otp_open)
+        })
     }
 
     /// Wake up again when the next thing is due.
@@ -1599,6 +2128,12 @@ impl State {
         if self.copied.is_some() || !self.throttle.wait(now.steady).is_zero() {
             next = next.min(Duration::from_secs(1));
         }
+        if self.shows_code() {
+            // As the second turns, so that an expired code is not left on screen.
+            let into = now.wall.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let into = Duration::from_nanos(into.subsec_nanos().into());
+            next = next.min(Duration::from_millis(1001) - into);
+        }
         tx.wake_after_key(TICK, next.max(Duration::from_millis(50)));
     }
 
@@ -1620,6 +2155,7 @@ impl State {
             Key::Command('f') => tx.focus("search", true),
             Key::Command('e') => self.edit_entry(tx),
             Key::Command('c') => self.copy_selected(tx),
+            Key::Command('t') => self.copy_code(tx),
             Key::Command(',') => self.show_preferences(tx),
             Key::Down => self.step(true),
             Key::Up => self.step(false),

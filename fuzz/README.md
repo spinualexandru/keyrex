@@ -37,6 +37,12 @@ Tests vault deserialization with arbitrary JSON-like input:
 cargo +nightly fuzz run fuzz_json_parsing
 ```
 
+### Fuzz Two-Factor Setup Keys
+Tests parsing of setup keys and `otpauth://` links, and code generation:
+```bash
+cargo +nightly fuzz run fuzz_otp
+```
+
 ## Running with Time Limit
 
 Run fuzzing for a specific duration (e.g., 60 seconds):
@@ -99,6 +105,7 @@ cargo +nightly fuzz run fuzz_encrypt_decrypt -- -jobs=4
 - **fuzz_vault_operations**: CRUD operations, validation, consistency
 - **fuzz_password_validation**: Password strength checking, edge cases
 - **fuzz_json_parsing**: Deserialization, malformed JSON handling
+- **fuzz_otp**: Two-factor setup keys and links, code generation, saving
 
 ## Expected Behavior
 
@@ -118,6 +125,7 @@ To run fuzzing in CI with a time limit:
     cargo +nightly fuzz run fuzz_vault_operations -- -max_total_time=60
     cargo +nightly fuzz run fuzz_password_validation -- -max_total_time=60
     cargo +nightly fuzz run fuzz_json_parsing -- -max_total_time=60
+    cargo +nightly fuzz run fuzz_otp -- -max_total_time=60
 ```
 
 ## Troubleshooting

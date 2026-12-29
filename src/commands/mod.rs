@@ -3,11 +3,13 @@
 //! This module contains all command handlers organized by functionality:
 //! - `crud`: Create, Read, Update, Delete operations
 //! - `query`: Search and information display
+//! - `otp`: Two-factor codes
 //! - `security`: Encryption and decryption
 //! - `meta`: Vault management operations
 
 mod crud;
 mod meta;
+mod otp;
 mod query;
 mod security;
 mod tags;
@@ -16,10 +18,16 @@ mod vault;
 pub use vault::handle_vault_command;
 
 use crate::cli::Command;
+use crate::config::UnencryptedOtp;
 use crate::vault::Vault;
 
 /// Route CLI commands to their respective handlers
-pub fn handle_command(command: Command, vault: &mut Vault, is_encrypted: bool) {
+pub fn handle_command(
+    command: Command,
+    vault: &mut Vault,
+    is_encrypted: bool,
+    unencrypted_otp: UnencryptedOtp,
+) {
     match command {
         Command::Add { key, value } => crud::handle_add(vault, key, value, is_encrypted),
         Command::Get { key, copy } => crud::handle_get(vault, key, copy),
@@ -28,6 +36,7 @@ pub fn handle_command(command: Command, vault: &mut Vault, is_encrypted: bool) {
         Command::List { values, sort } => query::handle_list(vault, values, sort),
         Command::Search { pattern, values } => query::handle_search(vault, pattern, values),
         Command::Tag(args) => tags::handle_tag(vault, args, is_encrypted),
+        Command::Otp(args) => otp::handle_otp(vault, args, is_encrypted, unencrypted_otp),
         Command::Info => query::handle_info(vault, is_encrypted),
         Command::Clear { yes } => meta::handle_clear(vault, yes, is_encrypted),
         Command::Keys => query::handle_keys(vault),
@@ -38,7 +47,7 @@ pub fn handle_command(command: Command, vault: &mut Vault, is_encrypted: bool) {
             unreachable!("vault transfer commands are handled before vault initialization")
         }
         Command::Encrypt => security::handle_encrypt(vault, is_encrypted),
-        Command::Decrypt => security::handle_decrypt(vault, is_encrypted),
+        Command::Decrypt => security::handle_decrypt(vault, is_encrypted, unencrypted_otp),
     }
 }
 

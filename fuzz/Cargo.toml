@@ -40,3 +40,9 @@ name = "fuzz_json_parsing"
 path = "fuzz_targets/fuzz_json_parsing.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_otp"
+path = "fuzz_targets/fuzz_otp.rs"
+test = false
+doc = false

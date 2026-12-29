@@ -162,6 +162,7 @@ mod tests {
             key: key.into(),
             value: value.into(),
             tags: BTreeSet::new(),
+            otp: None,
         }
     }
 

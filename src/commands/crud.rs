@@ -43,6 +43,17 @@ pub fn handle_get(vault: &mut Vault, key: String, copy: bool) {
         security::check_file_permissions_warn(&path);
     }
     if let Some(entry) = vault.get_entry(&key) {
+        if entry.value.is_empty() && entry.otp.is_some() {
+            eprintln!(
+                "{}",
+                format!(
+                    "✗ Entry '{key}' has two-factor codes but no value. Use 'keyrex otp {key}' for a code."
+                )
+                .red()
+                .bold()
+            );
+            std::process::exit(1);
+        }
         if copy {
             match clipboard::copy_text(&entry.value) {
                 Ok(()) => {
@@ -97,13 +108,18 @@ pub fn handle_remove(vault: &mut Vault, key: String, yes: bool, is_encrypted: bo
     if let Ok(path) = Vault::get_user_vault_path() {
         security::check_file_permissions_warn(&path);
     }
-    if !vault.entries.contains_key(&key) {
+    let Some(entry) = vault.entries.get(&key) else {
         eprintln!("{}", format!("✗ Entry '{}' not found", key).red().bold());
         std::process::exit(1);
-    }
+    };
 
     if !yes {
-        match output::confirm(&format!("Remove entry '{}'? [y/N]", key)) {
+        let question = if entry.otp.is_some() {
+            format!("Remove entry '{key}' and its two-factor codes? You may lose access to the account if it still asks for them. [y/N]")
+        } else {
+            format!("Remove entry '{key}'? [y/N]")
+        };
+        match output::confirm(&question) {
             Ok(true) => {}
             Ok(false) => {
                 println!("{}", "Cancelled.".yellow());

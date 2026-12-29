@@ -2,7 +2,7 @@
 
 use crate::app::State;
 use rune::edit::SecretInput;
-use rune::{El, TextEdit, Tx, col, row, secret_input, text};
+use rune::{ClipboardContent, El, TextEdit, Tx, col, row, secret_input, text};
 use rune_kit::{
     Button, ButtonVariant, Field, IconButton, IconButtonVariant, Kit, TextInput, glyphs,
 };
@@ -15,6 +15,8 @@ pub struct SecretField<'a> {
     /// Finds the input again when an event arrives; the form may be gone by then.
     pub find: fn(&mut State) -> Option<&mut SecretInput>,
     pub submit: fn(&mut State, &mut Tx),
+    /// Sees what is pasted first. Whether it took it.
+    pub paste: Option<fn(&mut State, &ClipboardContent, &mut Tx) -> bool>,
 }
 
 impl SecretField<'_> {
@@ -25,6 +27,7 @@ impl SecretField<'_> {
             input,
             find,
             submit,
+            paste,
         } = self;
         let multiline = !input.is_single_line();
         let shown = input.is_revealed();
@@ -41,6 +44,9 @@ impl SecretField<'_> {
         } else {
             field.single_line()
         };
+        if let Some(paste) = paste {
+            field = field.on_input_paste(paste);
+        }
         let eye = IconButton::new(if shown {
             &glyphs::EYE_OFF
         } else {

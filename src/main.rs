@@ -3,7 +3,7 @@ use colored::Colorize;
 use keyrex::cli::{Cli, Command, CompletionCommand};
 use keyrex::commands::{handle_command, handle_vault_command};
 use keyrex::completions;
-use keyrex::config;
+use keyrex::config::Config;
 use keyrex::crypto::{prompt_password, reset_attempts};
 use keyrex::logging;
 use keyrex::session;
@@ -16,7 +16,8 @@ fn main() {
 
     debug!("Starting KeyRex");
     let cli = Cli::parse();
-    debug!(?cli, "Parsed CLI arguments");
+    // Never log the arguments themselves: `add` and `update` take secrets.
+    debug!(config = ?cli.config, "Parsed CLI arguments");
 
     if let Command::Completions { command } = &cli.command {
         let command = *command;
@@ -44,7 +45,7 @@ fn main() {
     }
 
     // Load configuration and set vault path
-    match config::Config::load(cli.config.clone()) {
+    match Config::load(cli.config.clone()) {
         Ok(vault_path) => {
             info!(path = %vault_path.display(), "Loaded vault configuration");
             if let Err(e) = Vault::set_vault_path(vault_path) {
@@ -68,8 +69,23 @@ fn main() {
         }
     }
 
+    let unencrypted_otp =
+        match Config::file(cli.config.clone()).and_then(|file| Config::unencrypted_otp(&file)) {
+            Ok(setting) => setting,
+            Err(e) => {
+                error!(error = %e, "Failed to load configuration");
+                eprintln!(
+                    "{}",
+                    format!("✗ Failed to load configuration: {}", e)
+                        .red()
+                        .bold()
+                );
+                std::process::exit(1);
+            }
+        };
+
     if let Command::Vault { command } = cli.command {
-        if let Err(error) = handle_vault_command(command) {
+        if let Err(error) = handle_vault_command(command, unencrypted_otp) {
             error!(%error, "Vault transfer failed");
             eprintln!(
                 "{}",
@@ -118,7 +134,7 @@ fn main() {
         Command::Keys => {
             debug!("Loading unencrypted vault for key completion");
             match Vault::load() {
-                Ok(mut vault) => handle_command(Command::Keys, &mut vault, false),
+                Ok(mut vault) => handle_command(Command::Keys, &mut vault, false, unencrypted_otp),
                 Err(e) => {
                     error!(error = %e, "Failed to load vault for key completion");
                     std::process::exit(1);
@@ -193,6 +209,6 @@ fn main() {
     }
 
     debug!("Dispatching command");
-    handle_command(cli.command, &mut vault, is_encrypted);
+    handle_command(cli.command, &mut vault, is_encrypted, unencrypted_otp);
     debug!("Command completed successfully");
 }
