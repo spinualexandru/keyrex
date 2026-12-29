@@ -1,6 +1,6 @@
 //! Query operations for searching and displaying vault information
 
-use crate::vault::Vault;
+use crate::vault::{Entry, Vault};
 use chrono::{DateTime, Local, Utc};
 use colored::Colorize;
 
@@ -21,7 +21,7 @@ pub fn handle_list(vault: &Vault, values: bool, sort: bool) {
             println!(
                 "{} => {}",
                 entry.key.to_string().cyan().bold(),
-                entry.value.green().bold()
+                shown_value(entry).green().bold()
             );
         } else {
             println!("  {}", entry.key.cyan());
@@ -53,11 +53,20 @@ pub fn handle_search(vault: &Vault, pattern: String, values: bool) {
             println!(
                 "  {} {}",
                 format!("{}:", entry.key).cyan().bold(),
-                entry.value.bright_white()
+                shown_value(entry).bright_white()
             );
         } else {
             println!("  {}", entry.key.cyan());
         }
+    }
+}
+
+/// An entry may hold two-factor codes and nothing else.
+fn shown_value(entry: &Entry) -> &str {
+    if entry.value.is_empty() && entry.otp.is_some() {
+        "(two-factor codes only)"
+    } else {
+        &entry.value
     }
 }
 

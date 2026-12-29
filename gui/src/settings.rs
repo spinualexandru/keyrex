@@ -1,7 +1,8 @@
 //! Preferences of the desktop app.
 //!
-//! They live beside keyrex's `config.toml` rather than in it, so the app never rewrites a
-//! file the user maintains. Nothing secret is stored here.
+//! They live beside keyrex's `config.toml` rather than in it, as that file is the user's. The
+//! exception is what the CLI must follow too, which `keyrex::config` changes in place. Nothing
+//! secret is stored here.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;

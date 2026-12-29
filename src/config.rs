@@ -16,11 +16,16 @@
 //! ```toml
 //! [default]
 //! path = "/path/to/vault.dat"
+//!
+//! [otp]
+//! unencrypted = "confirm"
 //! ```
 
+use crate::storage;
 use serde::Deserialize;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -44,12 +49,49 @@ pub enum ConfigError {
     /// Falling back to the default vault would run the command on a vault nobody named.
     #[error("{} does not say where the vault is; add a path under [default]", .0.display())]
     MissingPath(PathBuf),
+
+    #[error("Failed to edit config file: {0}")]
+    EditError(#[from] toml_edit::TomlError),
+
+    #[error("The [otp] section of the config file is not a table")]
+    InvalidOtpSection,
+}
+
+/// What to do before storing two-factor secrets in a vault that is not encrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnencryptedOtp {
+    /// Ask each time.
+    #[default]
+    Confirm,
+    Allow,
+    Refuse,
+}
+
+impl UnencryptedOtp {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Allow => "allow",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
+/// Unknown settings are errors here: a misspelled one would leave a protection off unnoticed.
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OtpConfig {
+    #[serde(default)]
+    pub unencrypted: UnencryptedOtp,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub default: DefaultConfig,
+    #[serde(default)]
+    pub otp: OtpConfig,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -102,6 +144,61 @@ impl Config {
         Ok(config_dir)
     }
 
+    /// The configuration file in use, whether or not it exists.
+    pub fn file(explicit_config_path: Option<PathBuf>) -> Result<PathBuf, ConfigError> {
+        explicit_config_path.map_or_else(Self::get_config_file_path, Ok)
+    }
+
+    /// Read the `[otp]` setting. A file that does not exist holds the default.
+    pub fn unencrypted_otp(file: &Path) -> Result<UnencryptedOtp, ConfigError> {
+        match fs::read_to_string(file) {
+            Ok(contents) => Ok(toml::from_str::<Config>(&contents)?.otp.unencrypted),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(UnencryptedOtp::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Change the `[otp]` setting, creating the file if needed. The user maintains this file, so
+    /// everything else in it, comments included, stays as it was.
+    pub fn set_unencrypted_otp(file: &Path, setting: UnencryptedOtp) -> Result<(), ConfigError> {
+        // Dotfile managers link to this file; replacing the link would disconnect it.
+        let file = storage::resolve_link(file)?;
+        let (contents, permissions) = match fs::read_to_string(&file) {
+            Ok(contents) => (contents, Some(fs::metadata(&file)?.permissions())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (String::new(), None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut document: toml_edit::DocumentMut = contents.parse()?;
+        let section = document
+            .entry("otp")
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .ok_or(ConfigError::InvalidOtpSection)?;
+        match section
+            .get_mut("unencrypted")
+            .and_then(|it| it.as_value_mut())
+        {
+            Some(value) => {
+                let decor = value.decor().clone();
+                *value = setting.name().into();
+                *value.decor_mut() = decor;
+            }
+            None => {
+                section.insert("unencrypted", toml_edit::value(setting.name()));
+            }
+        }
+
+        let directory = file.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(directory)?;
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(document.to_string().as_bytes())?;
+        if let Some(permissions) = permissions {
+            staged.as_file().set_permissions(permissions)?;
+        }
+        staged.persist(&file).map_err(|error| error.error)?;
+        Ok(())
+    }
+
     /// Load and parse configuration from a file. `None` if it does not name a vault.
     fn load_from_file(path: &PathBuf) -> Result<Option<PathBuf>, ConfigError> {
         let contents = fs::read_to_string(path)?;
@@ -149,23 +246,97 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn config(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.toml");
+        fs::write(&file, contents).unwrap();
+        (directory, file)
+    }
+
     /// It used to open the default vault, with only a warning in the log.
     #[test]
     fn a_named_config_file_must_name_a_vault() {
-        let directory = tempfile::tempdir().unwrap();
-        let file = directory.path().join("config.toml");
-        for contents in ["", "vault_path = 'x'"] {
-            fs::write(&file, contents).unwrap();
+        for contents in ["", "vault_path = 'x'", "[otp]\nunencrypted = 'allow'"] {
+            let (_directory, file) = config(contents);
             assert!(matches!(
                 Config::load(Some(file.clone())),
                 Err(ConfigError::MissingPath(path)) if path == file
             ));
         }
-        fs::write(&file, "[default]\npath = '/tmp/x.dat'").unwrap();
+        let (_directory, file) = config("[default]\npath = '/tmp/x.dat'");
+        assert_eq!(Config::load(Some(file)).unwrap(), Path::new("/tmp/x.dat"));
+    }
+
+    #[test]
+    fn the_unencrypted_otp_setting_is_read_strictly() {
+        let read = |contents: &str| {
+            let (_directory, file) = config(contents);
+            Config::unencrypted_otp(&file)
+        };
+        assert_eq!(read("").unwrap(), UnencryptedOtp::Confirm);
+        for setting in [
+            UnencryptedOtp::Confirm,
+            UnencryptedOtp::Allow,
+            UnencryptedOtp::Refuse,
+        ] {
+            let contents = format!("[otp]\nunencrypted = '{}'", setting.name());
+            assert_eq!(read(&contents).unwrap(), setting);
+        }
+        assert!(read("[otp]\nunencrypted = 'never'").is_err());
+        assert!(read("[otp]\nunencripted = 'refuse'").is_err());
         assert_eq!(
-            Config::load(Some(file)).unwrap(),
-            PathBuf::from("/tmp/x.dat")
+            Config::unencrypted_otp(Path::new("/nonexistent/config.toml")).unwrap(),
+            UnencryptedOtp::Confirm
         );
+    }
+
+    #[test]
+    fn changing_the_setting_keeps_the_rest_of_the_file() {
+        let (_directory, file) = config("# Mine\n[default]\npath = '/tmp/x.dat' # here\n");
+        Config::set_unencrypted_otp(&file, UnencryptedOtp::Refuse).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "# Mine\n[default]\npath = '/tmp/x.dat' # here\n\n[otp]\nunencrypted = \"refuse\"\n"
+        );
+
+        let (_directory, file) = config("[otp]\n# Why\nunencrypted = 'refuse' # because\n");
+        Config::set_unencrypted_otp(&file, UnencryptedOtp::Allow).unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "[otp]\n# Why\nunencrypted = \"allow\" # because\n"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("new").join("config.toml");
+        Config::set_unencrypted_otp(&file, UnencryptedOtp::Allow).unwrap();
+        assert_eq!(
+            Config::unencrypted_otp(&file).unwrap(),
+            UnencryptedOtp::Allow
+        );
+
+        for broken in ["otp = 1", "not toml"] {
+            let (_directory, file) = config(broken);
+            assert!(Config::set_unencrypted_otp(&file, UnencryptedOtp::Allow).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_the_setting_keeps_links_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (directory, file) = config("");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let link = directory.path().join("link.toml");
+        symlink(&file, &link).unwrap();
+        Config::set_unencrypted_otp(&link, UnencryptedOtp::Refuse).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            Config::unencrypted_otp(&file).unwrap(),
+            UnencryptedOtp::Refuse
+        );
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 
     #[test]

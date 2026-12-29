@@ -7,21 +7,22 @@
 
 use crate::settings::Settings;
 use keyrex::backup::plaintext_recovery_copies;
-use keyrex::config::ConfigError;
+use keyrex::config::{Config, ConfigError, UnencryptedOtp};
 use keyrex::crypto::{CryptoError, UnlockThrottle, validate_password_strength};
 use keyrex::generator::PasswordRecipe;
+use keyrex::otp::{Otp, OtpError};
 use keyrex::unlocked::{UnlockedVault, VaultStatus};
 use keyrex::vault::{Entry, Vault, VaultError};
 use rune::edit::SecretInput;
 use rune::{AppHandle, Key, KeyEvent, SecretCopy, SecretState, TextEdit, Tx, WakeKey};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a revealed value stays on screen.
 pub const REVEAL_FOR: Duration = Duration::from_secs(30);
@@ -30,6 +31,7 @@ const TICK: WakeKey = WakeKey::new(1);
 /// Only true once the latest version really is loaded.
 const CHANGED_OUTSIDE: &str = "Another program changed the vault, so nothing was saved. The latest version is now loaded. Check your change and save it again.";
 const ENTRY_CHANGED_OUTSIDE: &str = "Another program changed this entry, so nothing was saved. What you had not changed yourself now shows the latest version. Check it and save again.";
+const UNENCRYPTED_OTP_REFUSED: &str = "This vault is not encrypted, and your preferences do not allow two-factor keys in it. Encrypt the vault first.";
 pub const NOT_SAVED: &str =
     "The last change could not be saved. Open the vault again to see what it contains.";
 /// Longer than any save should take, but not so long that it holds up a shutdown for good.
@@ -190,6 +192,16 @@ pub struct EntryForm {
     pub value: SecretInput,
     pub tags: BTreeSet<String>,
     pub new_tag: TextEdit,
+    /// The two-factor codes the entry will have, unless a new setup key is typed.
+    pub otp: Option<Otp>,
+    /// A new setup key or link. One that is already saved is never shown again.
+    pub otp_input: SecretInput,
+    pub otp_open: bool,
+    /// Another program changed the codes, and so did the user. Saving waits for a decision.
+    pub otp_conflict: bool,
+    /// Asking whether the setup key may be stored unencrypted. Saving waits for the answer.
+    pub otp_question: bool,
+    otp_unencrypted_accepted: bool,
     pub recipe: PasswordRecipe,
     pub generator_open: bool,
     pub error: Option<String>,
@@ -237,6 +249,8 @@ pub struct Notice {
 
 pub struct Copied {
     pub key: String,
+    /// The entry's two-factor code rather than its value.
+    pub is_code: bool,
     pub until: Deadline,
     copy: SecretCopy,
 }
@@ -271,10 +285,15 @@ pub struct State {
     pub warning: WarningCard,
     find_vault: FindVault,
     settings_path: Option<PathBuf>,
+    /// keyrex's own configuration, shared with the CLI.
+    config_file: Option<PathBuf>,
+    /// What that configuration says, as last read.
+    pub unencrypted_otp: UnencryptedOtp,
     activity: Activity,
     handle: Option<AppHandle<State>>,
     /// The countdowns as last drawn, so the screen is redrawn once a second, not per frame.
-    countdowns: [u64; 2],
+    /// The last one is the clock itself, while a two-factor code that depends on it is shown.
+    countdowns: [u64; 3],
     epoch: u64,
     /// Vault writes in flight, counted across locks so closing can wait for them.
     writes: usize,
@@ -442,6 +461,12 @@ impl EntryForm {
                 .multiline(),
             tags: entry.map(|entry| entry.tags.clone()).unwrap_or_default(),
             new_tag: TextEdit::default(),
+            otp: entry.and_then(|entry| entry.otp.clone()),
+            otp_input: SecretInput::empty(),
+            otp_open: false,
+            otp_conflict: false,
+            otp_question: false,
+            otp_unencrypted_accepted: false,
             recipe: PasswordRecipe::default(),
             generator_open: false,
             error: None,
@@ -465,11 +490,34 @@ impl EntryForm {
         }
     }
 
-    fn entry(&self) -> Entry {
+    /// The codes the entry gets if it is saved now.
+    pub fn chosen_otp(&self) -> Result<Option<Otp>, OtpError> {
+        if self.otp_input.is_empty() {
+            Ok(self.otp.clone())
+        } else {
+            self.otp_input.expose_secret(Otp::parse).map(Some)
+        }
+    }
+
+    /// Stop entering a setup key and use `otp` instead.
+    pub fn set_otp(&mut self, otp: Option<Otp>) {
+        self.otp = otp;
+        self.otp_input.clear_and_hide();
+        self.otp_open = false;
+        self.otp_question = false;
+    }
+
+    /// Whether saving has to wait for an answer.
+    pub fn is_blocked(&self) -> bool {
+        self.conflict.is_some() || self.otp_conflict || self.otp_question
+    }
+
+    fn entry(&self, otp: Option<Otp>) -> Entry {
         Entry {
             key: self.entry_key().to_owned(),
             value: self.value.expose_secret(str::to_owned),
             tags: self.tags.clone(),
+            otp,
         }
     }
 
@@ -495,6 +543,19 @@ impl EntryForm {
                         self.value.replace_str(&new.value);
                     } else {
                         self.conflict = Some(Conflict::Value);
+                        self.error = None;
+                    }
+                }
+                if new.otp != old.otp {
+                    let mine = self.chosen_otp();
+                    if mine.as_ref() == Ok(&old.otp) || mine.as_ref() == Ok(&new.otp) {
+                        let otp = new.otp.clone();
+                        // Not `set_otp`: `old` still borrows the form.
+                        self.otp = otp;
+                        self.otp_input.clear_and_hide();
+                        self.otp_open = false;
+                    } else {
+                        self.otp_conflict = true;
                         self.error = None;
                     }
                 }
@@ -560,9 +621,11 @@ impl State {
             warning: WarningCard::default(),
             find_vault,
             settings_path,
+            config_file: None,
+            unencrypted_otp: UnencryptedOtp::default(),
             activity,
             handle,
-            countdowns: [0; 2],
+            countdowns: [0; 3],
             epoch: 0,
             writes: 0,
             close_when_saved: false,
@@ -593,6 +656,12 @@ impl State {
             Err(error) => state.config_failed(&error),
         }
         state
+    }
+
+    /// Read and change the settings shared with the CLI in this file.
+    pub fn with_config_file(mut self, file: Option<PathBuf>) -> Self {
+        self.config_file = file;
+        self
     }
 
     fn config_failed(&mut self, error: &ConfigError) {
@@ -1049,16 +1118,31 @@ impl State {
         let Some(form) = self.entry_form() else {
             return;
         };
-        if form.conflict.is_some() {
+        if form.is_blocked() {
             return;
         }
         form.add_tag();
         form.error = None;
-        let entry = form.entry();
+        let otp = match form.chosen_otp() {
+            Ok(otp) => otp,
+            Err(error) => {
+                form.error = Some(format!("{error}."));
+                return;
+            }
+        };
+        let entry = form.entry(otp);
         if let Err(error) = entry.validate() {
             form.error = Some(describe(&error));
             return;
         }
+        let had = form.original.as_ref().and_then(|entry| entry.otp.as_ref());
+        let adds_otp = entry.otp.is_some() && entry.otp.as_ref() != had;
+        if adds_otp && !self.may_store_otp() {
+            return;
+        }
+        let Some(form) = self.entry_form() else {
+            return;
+        };
         let original = form.original.as_ref().map(|entry| entry.key.clone());
         let key = entry.key.clone();
         self.edit(
@@ -1082,6 +1166,49 @@ impl State {
                 state.inform("Saved.", tx);
             },
         );
+    }
+
+    /// Whether the open form may save a new setup key in this vault. If not, the form says why
+    /// or asks.
+    fn may_store_otp(&mut self) -> bool {
+        if self.open().is_none_or(|open| open.vault.is_encrypted()) {
+            return true;
+        }
+        let setting = self.read_unencrypted_otp();
+        let Some(form) = self.entry_form() else {
+            return false;
+        };
+        match setting {
+            Ok(UnencryptedOtp::Allow) => return true,
+            Ok(UnencryptedOtp::Confirm) if form.otp_unencrypted_accepted => return true,
+            Ok(UnencryptedOtp::Confirm) => form.otp_question = true,
+            Ok(UnencryptedOtp::Refuse) => form.error = Some(UNENCRYPTED_OTP_REFUSED.into()),
+            Err(error) => {
+                form.error = Some(format!(
+                    "The keyrex configuration could not be read: {error}"
+                ));
+            }
+        }
+        false
+    }
+
+    pub fn store_otp_unencrypted(&mut self, tx: &mut Tx) {
+        if let Some(form) = self.entry_form() {
+            form.otp_question = false;
+            form.otp_unencrypted_accepted = true;
+        }
+        self.save_entry(tx);
+    }
+
+    /// Settle a conflict over the two-factor codes. Nothing is written before they press Save.
+    pub fn settle_otp(&mut self, keep_mine: bool, tx: &mut Tx) {
+        if let Some(form) = self.entry_form() {
+            if !keep_mine {
+                form.set_otp(form.original.as_ref().and_then(|entry| entry.otp.clone()));
+            }
+            form.otp_conflict = false;
+            tx.focus("entry-key", false);
+        }
     }
 
     /// Settle a conflict in the user's favor. Nothing is written before they press Save.
@@ -1195,6 +1322,26 @@ impl State {
             return;
         };
         let task = form.task;
+        if task == PasswordTask::Remove
+            && self.open().is_some_and(|open| open.vault.vault().has_otp())
+        {
+            let refusal = match self.read_unencrypted_otp() {
+                Ok(UnencryptedOtp::Refuse) => Some(
+                    "The vault holds two-factor keys, and your preferences do not allow storing them unencrypted.".into(),
+                ),
+                Ok(_) => None,
+                Err(error) => Some(format!(
+                    "The keyrex configuration could not be read: {error}"
+                )),
+            };
+            if refusal.is_some() {
+                self.password_form().unwrap().error = refusal;
+                return;
+            }
+        }
+        let Some(form) = self.password_form() else {
+            return;
+        };
         if task != PasswordTask::Remove
             && let Err(message) = check_new_password(&form.new, &form.confirm)
         {
@@ -1310,14 +1457,42 @@ impl State {
 
     /// Copy the selected value without showing it.
     pub fn copy_selected(&mut self, tx: &mut Tx) {
-        let clear_after = self.settings.clear_clipboard();
         let Some(entry) = self.open().and_then(OpenVault::selected_entry) else {
             return;
         };
+        if entry.value.is_empty() {
+            return self.copy_code(tx);
+        }
+        let (key, value) = (entry.key.clone(), SecretString::from(entry.value.as_str()));
+        self.copy(key, false, &value, tx);
+    }
+
+    /// Copy the selected entry's current two-factor code.
+    pub fn copy_code(&mut self, tx: &mut Tx) {
+        let Some(entry) = self.open().and_then(OpenVault::selected_entry) else {
+            return;
+        };
+        let Some(otp) = &entry.otp else { return };
+        let key = entry.key.clone();
+        match otp.code_at(SystemTime::now()) {
+            Ok(code) => {
+                let code = SecretString::from(code.code.as_str());
+                self.copy(key, true, &code, tx);
+            }
+            Err(error) => {
+                self.warn(format!("{error}."));
+                self.schedule(tx);
+            }
+        }
+    }
+
+    fn copy(&mut self, key: String, is_code: bool, secret: &SecretString, tx: &mut Tx) {
+        let clear_after = self.settings.clear_clipboard();
         self.copied = Some(Copied {
-            key: entry.key.clone(),
+            key,
+            is_code,
             until: Deadline::after(clear_after),
-            copy: tx.copy_secret(entry.value.as_str(), clear_after),
+            copy: tx.copy_secret(secret.expose_secret(), clear_after),
         });
         self.record_access();
         self.schedule(tx);
@@ -1413,6 +1588,12 @@ impl State {
     }
 
     pub fn show_preferences(&mut self, tx: &mut Tx) {
+        // The CLI or an editor may have changed it.
+        if let Err(error) = self.read_unencrypted_otp() {
+            self.warn(format!(
+                "The keyrex configuration could not be read: {error}"
+            ));
+        }
         self.show_dialog(Dialog::Preferences, "preferences-done", tx);
     }
 
@@ -1462,6 +1643,23 @@ impl State {
     pub fn set_clear_clipboard(&mut self, seconds: u64) {
         self.settings.clear_clipboard_seconds = seconds;
         self.save_settings();
+    }
+
+    fn read_unencrypted_otp(&mut self) -> Result<UnencryptedOtp, ConfigError> {
+        if let Some(file) = &self.config_file {
+            self.unencrypted_otp = Config::unencrypted_otp(file)?;
+        }
+        Ok(self.unencrypted_otp)
+    }
+
+    /// Kept in keyrex's configuration, so that the CLI follows it too.
+    pub fn set_unencrypted_otp(&mut self, setting: UnencryptedOtp) {
+        if let Some(file) = &self.config_file
+            && let Err(error) = Config::set_unencrypted_otp(file, setting)
+        {
+            return self.warn(format!("Preferences could not be saved: {error}"));
+        }
+        self.unencrypted_otp = setting;
     }
 
     fn save_settings(&mut self) {
@@ -1569,10 +1767,25 @@ impl State {
                 .map_or(Duration::ZERO, |copied| copied.until.left(now)),
         ]
         .map(seconds);
+        let clock = if self.shows_code() {
+            now.wall.duration_since(UNIX_EPOCH).unwrap_or_default()
+        } else {
+            Duration::ZERO
+        };
+        let countdowns = [countdowns[0], countdowns[1], clock.as_secs()];
         changed |= countdowns != self.countdowns;
         self.countdowns = countdowns;
         self.schedule(tx);
         changed
+    }
+
+    /// Whether a two-factor code, which changes with the clock, may be on screen.
+    fn shows_code(&self) -> bool {
+        self.open().is_some_and(|open| {
+            open.selected_entry()
+                .is_some_and(|entry| entry.otp.is_some())
+                || matches!(&open.dialog, Some(Dialog::Entry(form)) if form.otp_open)
+        })
     }
 
     /// Wake up again when the next thing is due.
@@ -1599,6 +1812,12 @@ impl State {
         if self.copied.is_some() || !self.throttle.wait(now.steady).is_zero() {
             next = next.min(Duration::from_secs(1));
         }
+        if self.shows_code() {
+            // As the second turns, so that an expired code is not left on screen.
+            let into = now.wall.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let into = Duration::from_nanos(into.subsec_nanos().into());
+            next = next.min(Duration::from_millis(1001) - into);
+        }
         tx.wake_after_key(TICK, next.max(Duration::from_millis(50)));
     }
 
@@ -1620,6 +1839,7 @@ impl State {
             Key::Command('f') => tx.focus("search", true),
             Key::Command('e') => self.edit_entry(tx),
             Key::Command('c') => self.copy_selected(tx),
+            Key::Command('t') => self.copy_code(tx),
             Key::Command(',') => self.show_preferences(tx),
             Key::Down => self.step(true),
             Key::Up => self.step(false),

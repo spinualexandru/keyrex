@@ -3,6 +3,7 @@
 use super::hint;
 use super::widgets::{button, outlined};
 use crate::app::{Moment, OpenVault, PasswordTask, State, seconds};
+use keyrex::otp::Otp;
 use keyrex::vault::Entry;
 use rune::{El, GrowthSpec, ScrollFade, ScrollSpec, col, icon, row, text};
 use rune_kit::shell::{SidebarRow, WindowTitlebar};
@@ -11,6 +12,7 @@ use rune_kit::{
     glyphs,
 };
 use std::borrow::Cow;
+use std::time::SystemTime;
 
 const ROW_HEIGHT: f32 = 44.0;
 /// When no entry has tags, so no row needs a second line.
@@ -353,29 +355,15 @@ fn detail(k: &Kit, state: &State, open: &OpenVault) -> El {
                 .color(k.c.text_base)
                 .wrap(),
         )
-        .child(value(k, entry, revealed))
-        .child(
-            row()
-                .gap(8.0)
-                .items_center()
-                .flex_wrap()
-                .child(button(
-                    k,
-                    "copy",
-                    "Copy",
-                    ButtonVariant::Contrast,
-                    false,
-                    |s, tx| s.copy_selected(tx),
-                ))
-                .child(button(
-                    k,
-                    "reveal",
-                    if revealed { "Hide" } else { "Reveal" },
-                    ButtonVariant::Neutral,
-                    false,
-                    |s, tx| s.toggle_reveal(tx),
-                )),
-        )
+        // An entry may hold two-factor codes and nothing else.
+        .children((!entry.value.is_empty() || entry.otp.is_none()).then(|| {
+            col()
+                .w_full()
+                .gap(18.0)
+                .child(value(k, entry, revealed))
+                .child(value_actions(k, revealed))
+        }))
+        .children(entry.otp.as_ref().map(|otp| code(k, otp)))
         .children(copied(k, state))
         .children((!entry.tags.is_empty()).then(|| {
             row().key("entry-tags").gap(6.0).flex_wrap().children(
@@ -405,6 +393,78 @@ fn detail(k: &Kit, state: &State, open: &OpenVault) -> El {
                     |s, tx| s.ask_delete(tx),
                 )),
         )
+}
+
+fn value_actions(k: &Kit, revealed: bool) -> El {
+    row()
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .child(button(
+            k,
+            "copy",
+            "Copy",
+            ButtonVariant::Contrast,
+            false,
+            |s, tx| s.copy_selected(tx),
+        ))
+        .child(button(
+            k,
+            "reveal",
+            if revealed { "Hide" } else { "Reveal" },
+            ButtonVariant::Neutral,
+            false,
+            |s, tx| s.toggle_reveal(tx),
+        ))
+}
+
+/// The current two-factor code. Unlike a value it is shown right away: it is useless within a
+/// minute, and the key it comes from never leaves the vault.
+fn code(k: &Kit, otp: &Otp) -> El {
+    let section = col().key("otp").w_full().gap(8.0).child(
+        text("Two-factor code")
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+    let code = match otp.code_at(SystemTime::now()) {
+        Ok(code) => code,
+        Err(error) => {
+            return section.child(
+                text(format!("{error}."))
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            );
+        }
+    };
+    section.child(
+        row()
+            .gap(12.0)
+            .items_center()
+            .flex_wrap()
+            .child(
+                text(code.grouped().to_string())
+                    .secure()
+                    .revealed(true)
+                    .font(
+                        rune::TextStyle {
+                            size: 22.0,
+                            ..k.ty.mono
+                        }
+                        .lh(28.0),
+                    )
+                    .color(k.c.text_base),
+            )
+            .child(button(
+                k,
+                "copy-code",
+                "Copy code",
+                ButtonVariant::Neutral,
+                false,
+                |s, tx| s.copy_code(tx),
+            ))
+            .child(hint(k, format!("Changes in {} s", code.seconds_left))),
+    )
 }
 
 fn value(k: &Kit, entry: &Entry, revealed: bool) -> El {
@@ -439,7 +499,8 @@ fn copied(k: &Kit, state: &State) -> Option<El> {
             .child(hint(
                 k,
                 format!(
-                    "\"{}\" is on the clipboard. It clears in {left} s.",
+                    "{}\"{}\" is on the clipboard. It clears in {left} s.",
+                    if copied.is_code { "The code for " } else { "" },
                     copied.key
                 ),
             ))

@@ -2,6 +2,7 @@
 //! --settle --scene vault`. They use a throwaway vault, never the user's.
 
 use crate::app::{Activity, Conflict, Dialog, NOT_SAVED, PasswordTask, State};
+use keyrex::otp::Otp;
 use keyrex::unlocked::UnlockedVault;
 use keyrex::vault::Entry;
 use rune::Tx;
@@ -59,6 +60,31 @@ pub static SCENES: &[Scene] = &[
     ("edit", |s| {
         *s = opened();
         s.edit_entry(&mut Tx::default());
+    }),
+    ("otp-setup", |s| {
+        *s = opened();
+        s.select("aws/production");
+        s.edit_entry(&mut Tx::default());
+        let form = s.entry_form().unwrap();
+        form.otp_open = true;
+        form.otp_input.replace_str("JBSWY3DPEHPK3PXP");
+    }),
+    ("otp-tallest", |s| {
+        *s = demo(Some(None), true);
+        s.edit_entry(&mut Tx::default());
+        let form = s.entry_form().unwrap();
+        form.generator_open = true;
+        form.otp_open = true;
+        form.otp_input.replace_str("KBSWY3DPEHPK3PXP");
+        s.save_entry(&mut Tx::default());
+    }),
+    ("otp-unencrypted", |s| {
+        *s = demo(Some(None), true);
+        s.edit_entry(&mut Tx::default());
+        let form = s.entry_form().unwrap();
+        form.otp_open = true;
+        form.otp_input.replace_str("KBSWY3DPEHPK3PXP");
+        s.save_entry(&mut Tx::default());
     }),
     ("conflict", |s| {
         *s = opened();
@@ -131,8 +157,14 @@ fn demo(password: Option<Option<&str>>, select: bool) -> State {
                         key: key.into(),
                         value: value.into(),
                         tags: tags.iter().map(ToString::to_string).collect(),
+                        otp: None,
                     })?;
                 }
+                vault.set_otp(
+                    "github-token",
+                    Otp::parse("JBSWY3DPEHPK3PXP").unwrap(),
+                    false,
+                )?;
                 Ok(())
             })
             .unwrap();

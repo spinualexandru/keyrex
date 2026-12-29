@@ -7,13 +7,14 @@ use crate::app::{
     seconds,
 };
 use crate::settings::{AUTO_LOCK_MINUTES, CLEAR_CLIPBOARD_SECONDS};
+use keyrex::config::UnencryptedOtp;
 use keyrex::generator::{MAX_LENGTH, MIN_LENGTH};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{
     ButtonVariant, IconButton, IconButtonVariant, Kit, SegmentedControl, Switch, glyphs,
 };
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 /// What the dialog's confirming button says and does.
 struct Confirm<'a> {
@@ -21,6 +22,8 @@ struct Confirm<'a> {
     variant: ButtonVariant,
     disabled: bool,
     press: fn(&mut State, &mut Tx),
+    /// Errors and questions, kept in view beside the buttons while a long form scrolls.
+    messages: Vec<El>,
 }
 
 pub fn dialogs(k: &Kit, state: &State, open: &OpenVault, layer: &mut Vec<El>) {
@@ -65,6 +68,11 @@ fn ask(
             busy || confirm.disabled,
             confirm.press,
         ));
+    let footer = col()
+        .w_full()
+        .gap(16.0)
+        .children(confirm.messages)
+        .child(footer);
     show(k, key, title, body, footer, layer);
 }
 
@@ -76,15 +84,10 @@ fn show(k: &Kit, key: &str, title: &str, body: El, footer: El, layer: &mut Vec<E
         // A stray click must not throw away what was typed.
         .click_outside(false)
         .on_close(State::close_dialog)
-        .child(
-            col()
-                .w_full()
-                .px(16.0)
-                .pb(16.0)
-                .gap(16.0)
-                .child(body.w_full())
-                .child(footer),
-        )
+        // A long form scrolls in a small window, and its buttons stay in view.
+        .body_scrollable(true)
+        .child(body.w_full().px(16.0).pb(16.0))
+        .footer(footer.w_full())
         .build(k, layer);
 }
 
@@ -93,10 +96,14 @@ fn delete(k: &Kit, state: &State, form: &DeleteForm, layer: &mut Vec<El>) {
         .gap(14.0)
         .child(hint(
             k,
-            format!(
-                "\"{}\" and its value will be gone for good.",
-                form.entry.key
-            ),
+            if form.entry.otp.is_some() {
+                format!(
+                    "\"{}\" and its two-factor codes will be gone for good. You may lose access to the account if it still asks for them.",
+                    form.entry.key
+                )
+            } else {
+                format!("\"{}\" and its value will be gone for good.", form.entry.key)
+            },
         ))
         .children(error_line(k, form.error.as_ref()));
     if form.changed {
@@ -111,6 +118,7 @@ fn delete(k: &Kit, state: &State, form: &DeleteForm, layer: &mut Vec<El>) {
         variant: ButtonVariant::Danger,
         disabled: form.changed,
         press: State::delete_entry,
+        messages: Vec::new(),
     };
     ask(
         k,
@@ -145,9 +153,14 @@ fn entry(k: &Kit, state: &State, form: &EntryForm, layer: &mut Vec<El>) {
             .build(k),
         )
         .child(generator(k, form))
-        .child(tags(k, form))
-        .children(error_line(k, form.error.as_ref()))
-        .children(form.conflict.map(|it| conflict(k, state, it)));
+        .child(two_factor(k, form))
+        .child(tags(k, form));
+    let messages = [
+        error_line(k, form.error.as_ref()),
+        form.conflict.map(|it| conflict(k, state, it)),
+        form.otp_conflict.then(|| otp_conflict(k, state)),
+        form.otp_question.then(|| otp_question(k, state)),
+    ];
     let title = if form.original.is_some() {
         "Edit entry"
     } else {
@@ -156,8 +169,9 @@ fn entry(k: &Kit, state: &State, form: &EntryForm, layer: &mut Vec<El>) {
     let confirm = Confirm {
         label: "Save",
         variant: ButtonVariant::Contrast,
-        disabled: form.conflict.is_some(),
+        disabled: form.is_blocked(),
         press: State::save_entry,
+        messages: messages.into_iter().flatten().collect(),
     };
     ask(k, state, "entry-dialog", title, body, confirm, layer);
 }
@@ -203,6 +217,141 @@ fn conflict(k: &Kit, state: &State, conflict: Conflict) -> El {
         ),
     };
     question(k, message, choices)
+}
+
+fn otp_conflict(k: &Kit, state: &State) -> El {
+    question(
+        k,
+        "Another program changed this entry's two-factor codes while you were changing them too, so nothing was saved. Which do you want?",
+        row()
+            .child(choice(k, state, "use-their-otp", "Use the new codes", |s, tx| {
+                s.settle_otp(false, tx)
+            }))
+            .child(choice(k, state, "keep-my-otp", "Keep mine", |s, tx| {
+                s.settle_otp(true, tx)
+            })),
+    )
+    .key("otp-conflict")
+}
+
+fn otp_question(k: &Kit, state: &State) -> El {
+    question(
+        k,
+        "This vault is not encrypted: anyone who can read the file could generate your codes. You can encrypt it in the preferences.",
+        row().child(choice(
+            k,
+            state,
+            "store-unencrypted",
+            "Store the key unencrypted",
+            State::store_otp_unencrypted,
+        )),
+    )
+    .key("otp-question")
+}
+
+/// Setting up, replacing, or removing two-factor codes. A saved setup key is never shown.
+fn two_factor(k: &Kit, form: &EntryForm) -> El {
+    let press = |key: &str, label: &str, change: fn(&mut EntryForm)| {
+        button(
+            k,
+            key,
+            label,
+            ButtonVariant::GhostMuted,
+            false,
+            move |s: &mut State, tx: &mut Tx| {
+                if let Some(form) = s.entry_form() {
+                    change(form);
+                    if form.otp_open {
+                        tx.focus_when_shown("otp-key", false);
+                    }
+                }
+                s.schedule(tx);
+            },
+        )
+    };
+    let had = form.original.as_ref().is_some_and(|it| it.otp.is_some());
+    if form.otp_open {
+        let status = if form.otp_input.is_empty() {
+            hint(
+                k,
+                "Paste the setup key or otpauth:// link that the site shows next to its QR code.",
+            )
+        } else {
+            match form
+                .chosen_otp()
+                .map(|otp| otp.map(|otp| otp.code_at(SystemTime::now())))
+            {
+                Ok(Some(Ok(code))) => row()
+                    .key("otp-preview")
+                    .gap(6.0)
+                    .items_center()
+                    .flex_wrap()
+                    .child(hint(k, "Enter this code on the site to finish:"))
+                    .child(
+                        text(code.grouped().to_string())
+                            .secure()
+                            .revealed(true)
+                            .font(k.ty.mono)
+                            .color(k.c.text_base),
+                    )
+                    .child(hint(k, format!("({} s)", code.seconds_left))),
+                Ok(Some(Err(error))) | Err(error) => hint(k, format!("{error}.")),
+                Ok(None) => hint(k, ""),
+            }
+        };
+        return col()
+            .w_full()
+            .gap(6.0)
+            .child(
+                SecretField {
+                    key: "otp-key",
+                    label: "Two-factor setup key",
+                    input: &form.otp_input,
+                    find: |s| Some(&mut s.entry_form()?.otp_input),
+                    submit: State::save_entry,
+                }
+                .build(k),
+            )
+            .child(status)
+            .child(
+                row().child(press("otp-cancel", "Do not change the codes", |form| {
+                    form.set_otp(form.otp.clone());
+                })),
+            );
+    }
+    if form.otp.is_some() {
+        return labelled(
+            k,
+            "Two-factor codes",
+            row()
+                .gap(6.0)
+                .items_center()
+                .flex_wrap()
+                .child(hint(k, "This entry has codes."))
+                .child(press("otp-replace", "Replace", |form| form.otp_open = true))
+                .child(press("otp-remove", "Remove", |form| form.set_otp(None))),
+        );
+    }
+    if had {
+        return labelled(
+            k,
+            "Two-factor codes",
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(hint(
+                    k,
+                    "They will be removed when you save. You may lose access to the account if it still asks for them.",
+                ))
+                .child(row().child(press("otp-keep", "Keep them", |form| {
+                    let otp = form.original.as_ref().and_then(|entry| entry.otp.clone());
+                    form.set_otp(otp);
+                }))),
+        );
+    }
+    row().child(press("otp-setup", "Set up two-factor codes", |form| {
+        form.otp_open = true;
+    }))
 }
 
 fn generator(k: &Kit, form: &EntryForm) -> El {
@@ -394,6 +543,7 @@ fn tag(k: &Kit, state: &State, form: &TagForm, layer: &mut Vec<El>) {
         variant: ButtonVariant::Contrast,
         disabled: false,
         press: State::rename_tag,
+        messages: Vec::new(),
     };
     ask(k, state, "tag-dialog", "Tag", body, confirm, layer);
 }
@@ -426,6 +576,13 @@ fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
         |_, tx| tx.focus("new-password", false)
     };
     let mut body = col().gap(14.0).child(hint(k, explanation));
+    let holds_otp = state.open().is_some_and(|it| it.vault.vault().has_otp());
+    if form.task == PasswordTask::Remove && holds_otp {
+        body = body.child(hint(
+            k,
+            "This includes two-factor keys: with them, anyone can generate your codes.",
+        ));
+    }
     if form.task != PasswordTask::Encrypt {
         body = body.child(
             SecretField {
@@ -468,6 +625,7 @@ fn password(k: &Kit, state: &State, form: &PasswordForm, layer: &mut Vec<El>) {
         variant,
         disabled: false,
         press: State::save_password,
+        messages: Vec::new(),
     };
     ask(k, state, "password-dialog", title, body, confirm, layer);
 }
@@ -502,6 +660,23 @@ fn preferences(k: &Kit, state: &State, open: &OpenVault, layer: &mut Vec<El>) {
     .label("Clear copied values after")
     .width(Some(408.0))
     .on_pick(|s: &mut State, index, _| s.set_clear_clipboard(CLEAR_CLIPBOARD_SECONDS[index]))
+    .build(k);
+
+    let choices = [
+        (UnencryptedOtp::Confirm, "Ask first"),
+        (UnencryptedOtp::Allow, "Allow"),
+        (UnencryptedOtp::Refuse, "Never"),
+    ];
+    let unencrypted_otp = SegmentedControl::new(
+        &choices.map(|(_, label)| label.to_owned()),
+        choices
+            .iter()
+            .position(|(setting, _)| *setting == state.unencrypted_otp),
+    )
+    .key("unencrypted-otp")
+    .label("Two-factor keys in unencrypted vaults")
+    .width(Some(408.0))
+    .on_pick(move |s: &mut State, index, _| s.set_unencrypted_otp(choices[index].0))
     .build(k);
 
     let task = |key: &str, label: &str, task| {
@@ -539,6 +714,12 @@ fn preferences(k: &Kit, state: &State, open: &OpenVault, layer: &mut Vec<El>) {
             "keyrex also locks when the computer sleeps or its screen locks.",
         ))
         .child(labelled(k, "Clear copied values after", clear))
+        .child(labelled(
+            k,
+            "Two-factor keys in unencrypted vaults",
+            unencrypted_otp,
+        ))
+        .child(hint(k, "The keyrex command line follows this too."))
         .child(labelled(k, "Vault", security))
         .child(hint(k, state.path.display().to_string()));
     let footer = row().w_full().justify_end().child(button(

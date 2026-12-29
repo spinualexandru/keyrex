@@ -85,6 +85,27 @@ The one exception is the last access time: `keyrex get` records it unencrypted i
 every read. When reads rewrote the vault, its modification time revealed the same
 information.
 
+### Vaults With Two-Factor Secrets
+
+An entry may have an `otp` object beside its `value`:
+
+```json
+{"algorithm": "SHA1", "digits": 6, "period": 30, "secret": "<base32>"}
+```
+
+It is encrypted with the rest of the vault. Codes are computed from it and the system clock as
+RFC 6238 describes; HMAC-SHA1 is still considered secure for this.
+
+KeyRex 0.4.0 and earlier drop entry fields they do not know when they save. So that they
+cannot do that to two-factor secrets, a vault that holds any is wrapped before encryption:
+
+```json
+{"vault": { "entries": {}, "...": "..." }, "version": 2}
+```
+
+Those versions cannot parse this and leave the file untouched. Vaults without two-factor
+secrets keep the unwrapped layout. A `version` KeyRex does not know is an error.
+
 ### Portable Backup Format
 
 `keyrex vault export` produces a logical backup distinct from the native
@@ -135,7 +156,9 @@ recorded rounds to keep tests fast.
 The encrypted payload decrypts to the same `snapshot` object. Timestamps are UTC
 Unix seconds. Entries are exported sorted by key; tags are optional and default
 to an empty set. Each key must be unique, and keys, values, and tags must meet
-normal vault validation rules. Plaintext backups are editable and have no
+normal vault validation rules. Entries with two-factor codes have the `otp` object described
+above, and only they may have an empty value. KeyRex 0.4.0 and earlier refuse backups with an
+`otp` field, as they do any field they do not know, so the backup version stays `1`. Plaintext backups are editable and have no
 cryptographic authenticity guarantee. Native plaintext integrity checks are
 regenerated when importing them.
 

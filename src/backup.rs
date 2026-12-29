@@ -4,6 +4,7 @@
 //! payloads record their KDF rounds so they remain independent of native defaults.
 
 use crate::crypto::{self, CryptoError};
+use crate::otp::Otp;
 use crate::storage::{self, Access};
 use crate::vault::{self, Entry, Vault, VaultError};
 use chrono::{DateTime, Utc};
@@ -44,6 +45,8 @@ pub enum BackupError {
     SourceMissing,
     #[error("Vault already exists; use --replace to restore or --merge to combine entries")]
     DestinationExists,
+    #[error("The backup holds two-factor secrets and the vault would not be encrypted, which your settings do not allow; nothing was imported")]
+    UnencryptedOtp,
     #[error("Vault changed during this operation; retry the import")]
     DestinationChanged,
     #[error("{0} conflicting entry key(s); use --on-conflict skip or --on-conflict overwrite")]
@@ -76,6 +79,9 @@ pub struct ImportOutcome {
     /// Conflicting entries identical to the local entry, under `--on-conflict overwrite`.
     pub unchanged: usize,
     pub skipped: usize,
+    /// Overwritten or unchanged entries that kept their local two-factor codes, because the
+    /// backup had none for them.
+    pub kept_otp: usize,
     pub changed: bool,
     pub encrypted: bool,
     pub recovery_path: Option<PathBuf>,
@@ -105,6 +111,8 @@ struct StrictEntry {
     value: String,
     #[serde(default)]
     tags: BTreeSet<String>,
+    #[serde(default)]
+    otp: Option<Otp>,
 }
 
 fn strict_entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Entry>, D::Error> {
@@ -114,6 +122,7 @@ fn strict_entries<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Entr
             key: entry.key,
             value: entry.value,
             tags: entry.tags,
+            otp: entry.otp,
         })
         .collect())
 }
@@ -275,6 +284,17 @@ impl BackupDocument {
         matches!(self.payload, Payload::Encrypted { .. })
     }
 
+    /// Whether this is a plaintext backup with two-factor secrets. What an encrypted one holds
+    /// is unknown until it is decoded.
+    pub fn has_plaintext_otp(&self) -> bool {
+        match &self.payload {
+            Payload::Plaintext { snapshot } => {
+                snapshot.entries.iter().any(|entry| entry.otp.is_some())
+            }
+            Payload::Encrypted { .. } => false,
+        }
+    }
+
     pub fn decode(&self, password: Option<&str>) -> Result<Vault, BackupError> {
         self.validate_header()?;
         match &self.payload {
@@ -319,6 +339,7 @@ pub struct VaultFile {
     data: Option<Zeroizing<Vec<u8>>>,
     /// Access time recorded beside the vault, which may be newer than the vault's own.
     accessed: Option<DateTime<Utc>>,
+    refuse_unencrypted_otp: bool,
 }
 
 fn directory_of(path: &Path) -> &Path {
@@ -336,7 +357,14 @@ impl VaultFile {
             target,
             data,
             accessed: vault::read_access_time(path),
+            refuse_unencrypted_otp: false,
         })
+    }
+
+    /// Fail imports that would leave the backup's two-factor secrets unencrypted.
+    pub fn refuse_unencrypted_otp(mut self) -> Self {
+        self.refuse_unencrypted_otp = true;
+        self
     }
 
     pub fn exists(&self) -> bool {
@@ -359,6 +387,14 @@ impl VaultFile {
         match mode {
             ImportMode::Restore { .. } => self.is_encrypted() && !document.is_encrypted(),
             ImportMode::Merge { .. } => document.is_encrypted() && !self.is_encrypted(),
+        }
+    }
+
+    /// Whether the vault would be encrypted after this import.
+    pub fn encrypted_after(&self, document: &BackupDocument, mode: ImportMode) -> bool {
+        match mode {
+            ImportMode::Merge { .. } if self.exists() => self.is_encrypted(),
+            _ => document.is_encrypted(),
         }
     }
 
@@ -399,12 +435,19 @@ impl VaultFile {
             return Err(BackupError::DestinationExists);
         }
         let incoming = document.decode(backup_password)?;
+        if self.refuse_unencrypted_otp
+            && incoming.has_otp()
+            && !self.encrypted_after(document, mode)
+        {
+            return Err(BackupError::UnencryptedOtp);
+        }
         let merging = matches!(mode, ImportMode::Merge { .. }) && self.exists();
         let mut outcome = ImportOutcome {
             added: incoming.entry_count(),
             overwritten: 0,
             unchanged: 0,
             skipped: 0,
+            kept_otp: 0,
             changed: true,
             encrypted: document.is_encrypted(),
             recovery_path: None,
@@ -423,8 +466,20 @@ impl VaultFile {
                 }
                 outcome.added = 0;
                 outcome.changed = false;
-                for (key, entry) in incoming.entries {
-                    match vault.entries.get(&key) {
+                for (key, mut entry) in incoming.entries {
+                    let existing = vault.entries.get(&key);
+                    // Backups made before the codes were set up have none, and losing them
+                    // can mean losing the account.
+                    if let Some(existing) = existing {
+                        if on_conflict == ConflictPolicy::Overwrite
+                            && entry.otp.is_none()
+                            && existing.otp.is_some()
+                        {
+                            entry.otp = existing.otp.clone();
+                            outcome.kept_otp += 1;
+                        }
+                    }
+                    match existing {
                         Some(_) if on_conflict == ConflictPolicy::Skip => {
                             outcome.skipped += 1;
                             continue;

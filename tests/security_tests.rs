@@ -263,6 +263,7 @@ fn test_sensitive_data_not_logged() {
         tags: Default::default(),
         key: "api_key".to_string(),
         value: "secret_api_key_12345".to_string(),
+        otp: None,
     };
 
     // Entry does implement Debug (for development), but in production

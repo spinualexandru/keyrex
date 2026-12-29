@@ -4,7 +4,9 @@
 
 use crate::app::{Activity, Conflict, Copied, Deadline, Dialog, FindVault, Moment, Screen, State};
 use crate::settings::Settings;
-use crate::{Arguments, files, hooks, parse, spec};
+use crate::{Arguments, config_file, files, hooks, parse, spec};
+use keyrex::config::{Config, UnencryptedOtp};
+use keyrex::otp::Otp;
 use keyrex::unlocked::{UnlockedVault, VaultStatus};
 use keyrex::vault::{Entry, Vault, VaultError};
 use rune::clipboard::{self, MemoryClipboard};
@@ -41,6 +43,7 @@ fn entry(key: &str, value: &str, tags: &[&str]) -> Entry {
         key: key.into(),
         value: value.into(),
         tags: tags.iter().map(ToString::to_string).collect(),
+        otp: None,
     }
 }
 
@@ -92,7 +95,8 @@ impl Window {
             Some(directory.path().join("gui.toml")),
             activity.clone(),
             handle,
-        );
+        )
+        .with_config_file(Some(directory.path().join("config.toml")));
         let mut window = Self {
             runtime: app
                 .with_state(state)
@@ -710,6 +714,278 @@ fn a_value_changed_on_both_sides_is_replaced_only_on_request() {
     }
 }
 
+const SETUP_KEY: &str = "JBSWY3DPEHPK3PXP";
+const OTHER_SETUP_KEY: &str = "KBSWY3DPEHPK3PXP";
+
+fn otp(key: &str) -> Otp {
+    Otp::parse(key).unwrap()
+}
+
+impl Window {
+    fn saved_otp(&self, password: Option<&str>) -> Option<Otp> {
+        self.saved(password).vault().entries["github"].otp.clone()
+    }
+
+    /// Unlocked, with "github" selected and its codes set up.
+    fn with_codes() -> Self {
+        let mut window = Self::start(Some(Some(PASSWORD)));
+        window.change_outside(|v| v.set_otp("github", otp(SETUP_KEY), false).map(drop));
+        window.type_into("password", PASSWORD);
+        window.click("unlock");
+        window.click("github");
+        window
+    }
+
+    fn is_code(&self, text: &str) -> bool {
+        // The code may have changed since it was copied.
+        let now = SystemTime::now();
+        [now, now - Duration::from_secs(30)]
+            .iter()
+            .any(|at| *otp(SETUP_KEY).code_at(*at).unwrap().code == *text)
+    }
+}
+
+#[test]
+fn two_factor_codes_are_set_up_copied_replaced_and_removed() {
+    let mut window = Window::unlocked();
+    window.click("github");
+    assert!(!window.shows("otp"));
+    window.click("edit");
+    window.click("otp-setup");
+    window.type_into("otp-key", "JBSWY3DPEHPK3PX1");
+    assert!(!window.shows("otp-preview"));
+    window.click("confirm");
+    assert!(window.form_error().contains("setup key"));
+    window.retype("otp-key", "jbsw y3dp ehpk 3pxp");
+    assert!(window.shows("otp-preview"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+    assert_eq!(
+        window.saved_value("github").as_deref(),
+        Some("hunter2-value")
+    );
+
+    assert!(window.shows("otp"));
+    window.click("copy-code");
+    let copied = window.clipboard.text().unwrap();
+    assert!(window.is_code(copied.as_str()));
+    assert!(window.state().copied.as_ref().unwrap().is_code);
+    window.click("lock");
+    assert!(window.clipboard_is_empty());
+
+    window.type_into("password", PASSWORD);
+    window.click("unlock");
+    window.click("github");
+    // Opening the form and changing something else keeps the codes, and never shows the key.
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    let form = window.state().entry_form().unwrap();
+    assert!(form.otp_input.is_empty());
+    assert!(!window.accessible_text().contains(SETUP_KEY));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+
+    // So does backing out of replacing or removing them.
+    window.click("edit");
+    window.click("otp-replace");
+    window.type_into("otp-key", OTHER_SETUP_KEY);
+    window.click("otp-cancel");
+    window.click("otp-remove");
+    window.click("otp-keep");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(SETUP_KEY)));
+
+    window.click("edit");
+    window.click("otp-replace");
+    window.type_into("otp-key", OTHER_SETUP_KEY);
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+    window.click("edit");
+    window.click("otp-remove");
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), None);
+    assert!(!window.shows("otp"));
+}
+
+#[test]
+fn an_entry_with_codes_only_copies_the_code() {
+    let mut window = Window::unlocked();
+    window.click("add");
+    window.type_into("entry-key", "codes");
+    window.click("confirm");
+    assert!(window.form_error().contains("empty"));
+    window.click("otp-setup");
+    window.type_into("otp-key", SETUP_KEY);
+    window.click("confirm");
+    assert!(window.shows("otp") && !window.shows("copy") && !window.shows("reveal"));
+    for shortcut in ['c', 't'] {
+        window.state().clear_clipboard(&mut Tx::at(0.0));
+        window.press(Key::Command(shortcut));
+        let copied = window.clipboard.text().unwrap();
+        assert!(window.is_code(copied.as_str()));
+    }
+}
+
+#[test]
+fn a_code_on_screen_is_redrawn_every_second_but_stays_out_of_accessibility() {
+    let mut window = Window::with_codes();
+    assert!(window.next_wake() <= Duration::from_millis(1001));
+    let shown = window.accessible_text();
+    let now = SystemTime::now();
+    for at in [now, now - Duration::from_secs(30)] {
+        let code = otp(SETUP_KEY).code_at(at).unwrap();
+        assert!(!shown.contains(code.code.as_str()) && !shown.contains(code.grouped().as_str()));
+    }
+    std::thread::sleep(window.next_wake());
+    assert!(window.state().tick(&mut Tx::at(0.0)));
+
+    // Nothing to redraw without one.
+    window.click("wifi");
+    window.tick();
+    assert!(window.next_wake() > Duration::from_secs(2));
+}
+
+#[test]
+fn codes_changed_elsewhere_are_kept_unless_the_user_changed_them_too() {
+    let mut window = Window::with_codes();
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    window.change_outside(|v| v.set_otp("github", otp(OTHER_SETUP_KEY), true).map(drop));
+    window.click("confirm");
+    assert!(window.form_error().contains("changed this entry"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+
+    for keep in [false, true] {
+        let mut window = Window::with_codes();
+        window.click("edit");
+        window.click("otp-remove");
+        window.change_outside(|v| v.set_otp("github", otp(OTHER_SETUP_KEY), true).map(drop));
+        window.click("confirm");
+        assert!(window.shows("otp-conflict"));
+        // Pressing Save again is not an answer.
+        window.click("confirm");
+        window.state().save_entry(&mut Tx::at(0.0));
+        assert_eq!(window.saved_otp(Some(PASSWORD)), Some(otp(OTHER_SETUP_KEY)));
+
+        window.click(if keep { "keep-my-otp" } else { "use-their-otp" });
+        window.click("confirm");
+        assert!(window.state().open().unwrap().dialog.is_none());
+        let expected = (!keep).then(|| otp(OTHER_SETUP_KEY));
+        assert_eq!(window.saved_otp(Some(PASSWORD)), expected);
+    }
+}
+
+#[test]
+fn unencrypted_vaults_take_setup_keys_only_as_the_preference_says() {
+    let start = |setting: Option<UnencryptedOtp>| {
+        let mut window = Window::start(Some(None));
+        if let Some(setting) = setting {
+            let config = window.directory.path().join("config.toml");
+            Config::set_unencrypted_otp(&config, setting).unwrap();
+        }
+        window.click("github");
+        window.click("edit");
+        window.click("otp-setup");
+        window.type_into("otp-key", SETUP_KEY);
+        window.click("confirm");
+        window
+    };
+
+    let mut window = start(None);
+    assert!(window.shows("otp-question"));
+    window.click("confirm");
+    assert_eq!(window.saved_otp(None), None);
+    // Backing out withdraws the question, so the rest can be saved.
+    window.click("otp-cancel");
+    assert!(!window.shows("otp-question"));
+    window.click("confirm");
+    assert!(window.state().open().unwrap().dialog.is_none());
+    assert_eq!(window.saved_otp(None), None);
+
+    let mut window = start(None);
+    window.click("store-unencrypted");
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+    // Changing something else later does not ask again.
+    window.click("edit");
+    window.type_into("new-tag", "mine");
+    window.click("confirm");
+    assert!(window.state().open().unwrap().dialog.is_none());
+
+    let window = start(Some(UnencryptedOtp::Allow));
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+
+    let mut window = start(Some(UnencryptedOtp::Refuse));
+    assert!(window.form_error().contains("not encrypted"));
+    assert_eq!(window.saved_otp(None), None);
+}
+
+/// The form is at its tallest here, and the window as small as it gets.
+#[test]
+fn the_tallest_form_can_be_used_in_the_smallest_window() {
+    let mut window = Window::start(Some(None));
+    window.runtime.set_viewport((760.0, 480.0), 1.0);
+    window.settle();
+    window.click("github");
+    window.click("edit");
+    window.click("generator");
+    window.click("otp-setup");
+    window.type_into("otp-key", SETUP_KEY);
+    window.state().save_entry(&mut Tx::at(0.0));
+    window.settle();
+    for button in ["store-unencrypted", "cancel", "confirm"] {
+        let ([_, y, _, height], _) = window.runtime.presented(button).unwrap();
+        assert!(y > 0.0 && y + height < 480.0, "{button} is cut off");
+    }
+    window.click("store-unencrypted");
+    assert_eq!(window.saved_otp(None), Some(otp(SETUP_KEY)));
+}
+
+#[test]
+fn removing_encryption_follows_the_preference_when_there_are_codes() {
+    let mut window = Window::with_codes();
+    window.click("preferences");
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    window.settle();
+    window.click("remove-encryption");
+    window.type_into("current-password", PASSWORD);
+    window.click("confirm");
+    assert!(window.shows("error"));
+    window.saved(Some(PASSWORD));
+
+    window.state().set_unencrypted_otp(UnencryptedOtp::Confirm);
+    window.click("confirm");
+    assert_eq!(
+        VaultStatus::of(&window.path()).unwrap(),
+        VaultStatus::Plaintext
+    );
+}
+
+#[test]
+fn the_shared_preference_is_kept_in_the_configuration_of_the_cli() {
+    let mut window = Window::unlocked();
+    let config = window.directory.path().join("config.toml");
+    std::fs::write(&config, "# Mine\n[default]\npath = 'x'\n").unwrap();
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.starts_with("# Mine\n[default]\npath = 'x'\n"));
+    assert_eq!(
+        Config::unencrypted_otp(&config).unwrap(),
+        UnencryptedOtp::Refuse
+    );
+
+    // Changed by hand while the app runs.
+    std::fs::write(&config, "[otp]\nunencrypted = 'allow'").unwrap();
+    window.click("preferences");
+    assert_eq!(window.state().unencrypted_otp, UnencryptedOtp::Allow);
+
+    std::fs::write(&config, "not toml").unwrap();
+    window.state().set_unencrypted_otp(UnencryptedOtp::Refuse);
+    assert_eq!(window.state().unencrypted_otp, UnencryptedOtp::Allow);
+    assert!(window.state().notice.as_ref().unwrap().is_error);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "not toml");
+}
+
 #[test]
 fn an_entry_deleted_elsewhere_comes_back_only_on_request() {
     let mut window = Window::unlocked();
@@ -1064,11 +1340,16 @@ fn development_builds_stay_away_from_the_users_files() {
     // Trying again after a failure asks once more, and must not switch vaults.
     assert_eq!(find_vault().unwrap(), vault);
     std::fs::remove_dir(directory).unwrap();
+    assert_eq!(config_file(None, true), None);
 
     let directory = tempfile::tempdir().unwrap();
     let config = directory.path().join("config.toml");
     let vault = directory.path().join("elsewhere.dat");
     std::fs::write(&config, format!("[default]\npath = '{}'", vault.display())).unwrap();
+    assert_eq!(
+        config_file(Some(config.clone()), true),
+        Some(config.clone())
+    );
     let (find_vault, settings) = files(Some(config.clone()), true);
     assert_eq!((find_vault().unwrap(), settings), (vault.clone(), None));
 

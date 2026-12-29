@@ -13,6 +13,7 @@ pub mod config;
 pub mod crypto;
 pub mod generator;
 pub mod logging;
+pub mod otp;
 pub mod output;
 pub mod security;
 pub mod session;

@@ -228,7 +228,7 @@ fn encrypted_tag_commands_preserve_encryption_and_memberships() {
     ] {
         let mut vault = Vault::load_encrypted(password).unwrap();
         let cli = Cli::parse_from(std::iter::once("keyrex").chain(args));
-        keyrex::commands::handle_command(cli.command, &mut vault, true);
+        keyrex::commands::handle_command(cli.command, &mut vault, true, Default::default());
         assert!(Vault::is_encrypted().unwrap());
         assert!(!fs::read_to_string(&env.vault_path)
             .unwrap()

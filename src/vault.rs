@@ -9,12 +9,14 @@
 //! - Timestamp tracking (created, updated, accessed)
 
 use crate::crypto;
+use crate::otp::Otp;
 use crate::storage;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{DateTime, Utc};
 use fslock::LockFile;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -66,7 +68,19 @@ pub enum VaultError {
 
     #[error("The vault password is required")]
     PasswordRequired,
+
+    #[error(
+        "This vault was saved by a newer version of KeyRex (format {0}); update KeyRex to open it"
+    )]
+    UnsupportedVersion(u64),
 }
+
+/// Format of vaults that hold two-factor secrets.
+///
+/// KeyRex 0.4 and earlier ignore fields they do not know, so they would open such a vault and
+/// drop the secrets on the next save. Wrapped in this version they cannot parse it, and leave
+/// it alone. Every other vault keeps the original, unversioned layout they can read.
+const OTP_VERSION: u64 = 2;
 
 /// How long to wait for another keyrex process to release the vault lock.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +99,10 @@ pub struct Entry {
     /// Omit empty tags to preserve the integrity checksum of older vaults.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
+    /// Two-factor codes. Kept apart from `value`, so nothing that shows, copies, or searches
+    /// values can expose the secret. Omitted when absent, for the same reason as `tags`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otp: Option<Otp>,
 }
 
 /// Never prints the value, so a debug log or panic message cannot leak it.
@@ -94,6 +112,7 @@ impl std::fmt::Debug for Entry {
             .field("key", &self.key)
             .field("value", &"[redacted]")
             .field("tags", &self.tags)
+            .field("otp", &self.otp)
             .finish()
     }
 }
@@ -110,7 +129,7 @@ impl Entry {
     ///
     /// Checks:
     /// - Key is not empty and <= 256 characters
-    /// - Value is not empty and <= 64KB
+    /// - Value is <= 64KB, and not empty unless the entry has two-factor codes
     /// - Neither contains null bytes (security risk for C interop)
     pub fn validate(&self) -> Result<(), VaultError> {
         // Validate key
@@ -132,7 +151,7 @@ impl Entry {
         }
 
         // Validate value
-        if self.value.is_empty() {
+        if self.value.is_empty() && self.otp.is_none() {
             return Err(VaultError::InvalidInput(
                 "Value cannot be empty".to_string(),
             ));
@@ -153,6 +172,11 @@ impl Entry {
 
         for tag in &self.tags {
             validate_tag(tag)?;
+        }
+
+        if let Some(otp) = &self.otp {
+            otp.validate()
+                .map_err(|error| VaultError::InvalidInput(error.to_string()))?;
         }
 
         Ok(())
@@ -271,9 +295,38 @@ struct StoredVault<'a> {
     last_updated_at: DateTime<Utc>,
 }
 
+/// `StoredVault` as saved when it holds two-factor secrets.
+#[derive(Serialize)]
+struct VersionedVault<'a> {
+    vault: StoredVault<'a>,
+    version: u64,
+}
+
+/// Reads just enough to tell the formats apart, without copying any secret.
+#[derive(Deserialize)]
+struct VaultFormat<'a> {
+    version: Option<u64>,
+    #[serde(borrow)]
+    vault: Option<&'a RawValue>,
+}
+
+fn parse_vault(json: &str) -> Result<Vault, VaultError> {
+    let format: VaultFormat = serde_json::from_str(json)?;
+    match (format.version, format.vault) {
+        (None, _) => Ok(serde_json::from_str(json)?),
+        (Some(OTP_VERSION), Some(vault)) => Ok(serde_json::from_str(vault.get())?),
+        (Some(OTP_VERSION), None) => {
+            Err(<serde_json::Error as serde::de::Error>::missing_field("vault").into())
+        }
+        (Some(version), _) => Err(VaultError::UnsupportedVersion(version)),
+    }
+}
+
 #[derive(Serialize)]
 struct StoredEntry<'a> {
     key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    otp: Option<&'a Otp>,
     #[serde(skip_serializing_if = "no_tags")]
     tags: &'a BTreeSet<String>,
     value: &'a str,
@@ -609,6 +662,7 @@ impl Vault {
                 .map(|(key, entry)| {
                     let stored = StoredEntry {
                         key: &entry.key,
+                        otp: entry.otp.as_ref(),
                         tags: &entry.tags,
                         value: &entry.value,
                     };
@@ -619,7 +673,14 @@ impl Vault {
             last_accessed_at: self.last_accessed_at,
             last_updated_at: self.last_updated_at,
         };
-        let data = to_wiped_json(&stored)?;
+        let data = if self.has_otp() {
+            to_wiped_json(&VersionedVault {
+                vault: stored,
+                version: OTP_VERSION,
+            })?
+        } else {
+            to_wiped_json(&stored)?
+        };
         match password {
             Some(password) => Ok(Zeroizing::new(crypto::encrypt(&data, password)?)),
             None => Ok(data),
@@ -634,7 +695,9 @@ impl Vault {
                 Self::decode_encrypted(data, |encrypted| crypto::decrypt(encrypted, password))
             }
             None => {
-                let vault: Self = serde_json::from_slice(data)?;
+                let json = std::str::from_utf8(data)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let vault = parse_vault(json)?;
                 // Verify HMAC if present (integrity check for plaintext vaults)
                 vault.verify_hmac()?;
                 Ok(vault)
@@ -649,7 +712,7 @@ impl Vault {
         let encrypted =
             std::str::from_utf8(data).map_err(|_| crypto::CryptoError::InvalidFormat)?;
         let plaintext = Zeroizing::new(decrypt(encrypted)?);
-        Ok(serde_json::from_str(&plaintext)?)
+        parse_vault(&plaintext)
     }
 
     /// Names the offending entry, so it can be fixed with `update`, `tag`, or `remove`.
@@ -679,14 +742,12 @@ impl Vault {
     }
 
     pub fn add_entry(&mut self, key: String, value: String) -> Result<(), VaultError> {
+        let existing = self.entries.get(&key);
         let entry = Entry {
             key: key.clone(),
             value,
-            tags: self
-                .entries
-                .get(&key)
-                .map(|e| e.tags.clone())
-                .unwrap_or_default(),
+            tags: existing.map(|e| e.tags.clone()).unwrap_or_default(),
+            otp: existing.and_then(|e| e.otp.clone()),
         };
         entry.validate()?;
         self.entries.insert(key, entry);
@@ -768,6 +829,7 @@ impl Vault {
                 key: key.to_string(),
                 value: value.clone(),
                 tags: BTreeSet::new(),
+                otp: None,
             };
             temp_entry.validate()?;
 
@@ -781,6 +843,61 @@ impl Vault {
                 key
             )))
         }
+    }
+
+    pub fn has_otp(&self) -> bool {
+        self.entries.values().any(|entry| entry.otp.is_some())
+    }
+
+    /// Give an entry two-factor codes, creating an entry without a value if there is none.
+    /// Codes it already has are only replaced on request, as losing them can mean losing the
+    /// account. Returns whether an entry was created.
+    pub fn set_otp(&mut self, key: &str, otp: Otp, replace: bool) -> Result<bool, VaultError> {
+        otp.validate()
+            .map_err(|error| VaultError::InvalidInput(error.to_string()))?;
+        let created = match self.entries.get_mut(key) {
+            Some(entry) if entry.otp.is_some() && !replace => {
+                return Err(VaultError::InvalidInput(format!(
+                    "Entry '{key}' already has two-factor codes"
+                )));
+            }
+            Some(entry) => {
+                entry.otp = Some(otp);
+                false
+            }
+            None => {
+                self.insert_entry(Entry {
+                    key: key.to_string(),
+                    value: String::new(),
+                    tags: BTreeSet::new(),
+                    otp: Some(otp),
+                })?;
+                true
+            }
+        };
+        self.last_updated_at = Utc::now();
+        Ok(created)
+    }
+
+    /// Remove an entry's two-factor codes, keeping its value. An entry that has nothing else
+    /// must be removed as a whole.
+    pub fn remove_otp(&mut self, key: &str) -> Result<(), VaultError> {
+        let entry = self.entries.get_mut(key).ok_or_else(|| {
+            VaultError::InvalidInput(format!("Entry with key '{}' not found", key))
+        })?;
+        if entry.otp.is_none() {
+            return Err(VaultError::InvalidInput(format!(
+                "Entry '{key}' has no two-factor codes"
+            )));
+        }
+        if entry.value.is_empty() {
+            return Err(VaultError::InvalidInput(format!(
+                "Entry '{key}' holds nothing but two-factor codes; remove the entry instead"
+            )));
+        }
+        entry.otp = None;
+        self.last_updated_at = Utc::now();
+        Ok(())
     }
 
     /// Add a tag, or replace every tag on one entry. Duplicate additions are a no-op.
@@ -897,7 +1014,116 @@ mod tests {
             key: key.into(),
             value: value.into(),
             tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            otp: None,
         }
+    }
+
+    const SETUP_KEY: &str = "JBSWY3DPEHPK3PXP";
+
+    fn otp() -> Otp {
+        Otp::parse(SETUP_KEY).unwrap()
+    }
+
+    /// Reads as KeyRex 0.4 does: unknown fields are ignored, and would be lost on saving.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct VaultBeforeOtp {
+        entries: HashMap<String, serde_json::Value>,
+        created_at: i64,
+        last_updated_at: i64,
+        last_accessed_at: i64,
+    }
+
+    #[test]
+    fn older_versions_cannot_open_vaults_whose_codes_they_would_drop() {
+        let mut vault = Vault::new();
+        vault.insert_entry(entry("a", "1", &["x"])).unwrap();
+        let before = vault.encode(None).unwrap();
+        assert!(serde_json::from_str::<VaultBeforeOtp>(&before).is_ok());
+        assert!(!before.contains("otp") && !before.contains("version"));
+
+        vault.set_otp("a", otp(), false).unwrap();
+        let with_otp = vault.encode(None).unwrap();
+        assert!(serde_json::from_str::<VaultBeforeOtp>(&with_otp).is_err());
+
+        // Without codes there is nothing to lose, so they can open it again.
+        vault.remove_otp("a").unwrap();
+        let after = vault.encode(None).unwrap();
+        assert!(serde_json::from_str::<VaultBeforeOtp>(&after).is_ok());
+    }
+
+    #[test]
+    fn two_factor_codes_survive_saving() {
+        let mut vault = Vault::new();
+        vault.insert_entry(entry("a", "1", &["x"])).unwrap();
+        vault.set_otp("a", otp(), false).unwrap();
+        assert!(vault.set_otp("only-codes", otp(), false).unwrap());
+        for password in [None, Some("Correct-Horse-9")] {
+            let encoded = vault.encode(password).unwrap();
+            assert_eq!(encoded.contains(SETUP_KEY), password.is_none());
+            let decoded = Vault::decode(encoded.as_bytes(), password).unwrap();
+            assert_eq!(decoded.entries, vault.entries);
+            decoded.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn changing_a_secret_in_a_plaintext_vault_is_detected() {
+        let mut vault = Vault::new();
+        vault.set_otp("a", otp(), false).unwrap();
+        let encoded = vault.encode(None).unwrap();
+        let changed = encoded.replace(SETUP_KEY, "KBSWY3DPEHPK3PXP");
+        assert!(matches!(
+            Vault::decode(changed.as_bytes(), None),
+            Err(VaultError::IntegrityCheckFailed)
+        ));
+    }
+
+    #[test]
+    fn formats_from_the_future_are_named_and_refused() {
+        for (data, version) in [(r#"{"version":3}"#, 3), (r#"{"version":1,"vault":{}}"#, 1)] {
+            assert!(matches!(
+                Vault::decode(data.as_bytes(), None),
+                Err(VaultError::UnsupportedVersion(found)) if found == version
+            ));
+        }
+        assert!(Vault::decode(br#"{"version":2}"#, None).is_err());
+        assert!(Vault::decode(b"\xff{", None).is_err());
+    }
+
+    #[test]
+    fn two_factor_codes_are_replaced_and_removed_only_on_purpose() {
+        let mut vault = Vault::new();
+        vault.insert_entry(entry("a", "1", &["x"])).unwrap();
+        assert!(vault.remove_otp("a").is_err());
+        assert!(!vault.set_otp("a", otp(), false).unwrap());
+
+        let other = Otp::parse("KBSWY3DPEHPK3PXP").unwrap();
+        assert!(vault.set_otp("a", other.clone(), false).is_err());
+        assert_eq!(vault.entries["a"].otp, Some(otp()));
+        vault.set_otp("a", other.clone(), true).unwrap();
+
+        // Changing the value or tags leaves them alone.
+        vault.update_entry("a", "2".into()).unwrap();
+        vault.add_entry("a".into(), "3".into()).unwrap();
+        vault.tag_entry("a", "y", false).unwrap();
+        assert_eq!(vault.entries["a"].otp, Some(other));
+        vault.remove_otp("a").unwrap();
+        assert_eq!(vault.entries["a"], entry("a", "3", &["x", "y"]));
+
+        // An entry must hold something.
+        vault.set_otp("only-codes", otp(), false).unwrap();
+        assert!(vault.remove_otp("only-codes").is_err());
+        assert!(vault.entries["only-codes"].otp.is_some());
+        assert!(vault.set_otp("", otp(), false).is_err());
+    }
+
+    #[test]
+    fn searching_and_printing_never_expose_a_setup_key() {
+        let mut vault = Vault::new();
+        vault.set_otp("a", otp(), false).unwrap();
+        assert!(vault.search_entries(SETUP_KEY).is_empty());
+        assert!(!format!("{vault:?}").contains(SETUP_KEY));
     }
 
     #[test]
@@ -953,6 +1179,7 @@ mod tests {
     #[test]
     fn test_entry_empty_key() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: String::new(),
             value: "value".to_string(),
@@ -963,6 +1190,7 @@ mod tests {
     #[test]
     fn test_entry_empty_value() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "key".to_string(),
             value: String::new(),
@@ -973,6 +1201,7 @@ mod tests {
     #[test]
     fn test_entry_key_with_null_bytes() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "key\0bad".to_string(),
             value: "value".to_string(),
@@ -983,6 +1212,7 @@ mod tests {
     #[test]
     fn test_entry_value_with_null_bytes() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "key".to_string(),
             value: "value\0bad".to_string(),
@@ -993,6 +1223,7 @@ mod tests {
     #[test]
     fn test_entry_key_exceeds_max_length() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "k".repeat(257),
             value: "value".to_string(),
@@ -1003,6 +1234,7 @@ mod tests {
     #[test]
     fn test_entry_value_exceeds_max_length() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "key".to_string(),
             value: "v".repeat(65 * 1024 + 1),
@@ -1013,6 +1245,7 @@ mod tests {
     #[test]
     fn test_entry_valid() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "mykey".to_string(),
             value: "myvalue".to_string(),
@@ -1023,6 +1256,7 @@ mod tests {
     #[test]
     fn test_entry_max_length_keys() {
         let entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "k".repeat(256),
             value: "v".repeat(64 * 1024),
@@ -1033,6 +1267,7 @@ mod tests {
     #[test]
     fn test_entry_sanitize() {
         let mut entry = Entry {
+            otp: None,
             tags: BTreeSet::new(),
             key: "key\x01\x02".to_string(),
             value: "value\x03\n".to_string(),

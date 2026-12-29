@@ -17,3 +17,10 @@ path = "${HOME}/.keyrex/vault.dat"
 # path = "~/.keyrex/vaults/work.dat"
 # path = "/mnt/encrypted/keyrex.dat"
 # path = "${HOME}/Documents/secrets/vault.dat"
+
+[otp]
+# Whether two-factor setup keys may be stored in a vault that is not encrypted:
+#   "confirm" - ask each time (default)
+#   "allow"   - store them without asking
+#   "refuse"  - never, not even with --yes
+unencrypted = "confirm"

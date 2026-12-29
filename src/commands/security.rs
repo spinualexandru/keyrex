@@ -1,6 +1,7 @@
 //! Security operations for vault encryption and decryption
 
 use crate::backup;
+use crate::config::UnencryptedOtp;
 use crate::crypto;
 use crate::output;
 use crate::vault::Vault;
@@ -62,10 +63,21 @@ pub fn handle_encrypt(vault: &Vault, is_encrypted: bool) {
     }
 }
 
-pub fn handle_decrypt(vault: &Vault, is_encrypted: bool) {
+pub fn handle_decrypt(vault: &Vault, is_encrypted: bool, unencrypted_otp: UnencryptedOtp) {
     if !is_encrypted {
         println!("{}", "✓ Vault is already decrypted".green().bold());
         return;
+    }
+
+    let with_otp = vault.entries.values().filter(|e| e.otp.is_some()).count();
+    if with_otp > 0 && unencrypted_otp == UnencryptedOtp::Refuse {
+        eprintln!(
+            "{}",
+            format!("✗ The vault holds two-factor secrets ({with_otp}), and your settings do not allow storing them unencrypted")
+                .red()
+                .bold()
+        );
+        std::process::exit(1);
     }
 
     println!(
@@ -76,6 +88,14 @@ pub fn handle_decrypt(vault: &Vault, is_encrypted: bool) {
     );
     println!();
 
+    if with_otp > 0 {
+        println!(
+            "{}",
+            format!("⚠ This also stores the two-factor secrets of {with_otp} entries unencrypted.")
+                .yellow()
+                .bold()
+        );
+    }
     match output::confirm("Are you sure you want to disable encryption? [y/N]") {
         Ok(true) => {}
         Ok(false) => {

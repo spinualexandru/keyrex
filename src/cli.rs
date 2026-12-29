@@ -74,6 +74,9 @@ pub enum Command {
     #[command(about = "Tag entries, find entries by tag, or manage tags")]
     Tag(TagArgs),
 
+    #[command(about = "Show two-factor (2FA) codes, or set them up")]
+    Otp(OtpArgs),
+
     #[command(about = "Export, restore, or merge portable vault backups")]
     Vault {
         #[command(subcommand)]
@@ -197,6 +200,67 @@ pub enum TagCommand {
 
     #[command(about = "Remove a tag from every entry, keeping the entries")]
     Remove { tag: String },
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+pub struct OtpArgs {
+    #[arg(
+        value_name = "KEY",
+        required_unless_present = "list",
+        help = "The entry whose current code to show"
+    )]
+    pub key: Option<String>,
+
+    #[arg(
+        short,
+        long,
+        help = "Copy the code to the clipboard instead of printing it"
+    )]
+    pub copy: bool,
+
+    #[arg(long, conflicts_with_all = ["key", "copy"],
+        help = "List the entries that have two-factor codes")]
+    pub list: bool,
+
+    #[command(subcommand)]
+    pub command: Option<OtpCommand>,
+}
+
+/// Setup keys are never arguments: those end up in the shell history and process list.
+#[derive(Subcommand, Debug)]
+pub enum OtpCommand {
+    #[command(
+        about = "Set up two-factor codes for an entry, creating it if needed",
+        long_about = "Set up two-factor codes for an entry, creating it if needed.\n\n\
+            Asks for the setup key or otpauth:// link that the site shows next to its QR code, \
+            then prints the current code so you can confirm it on the site."
+    )]
+    Add {
+        #[arg(help = "The entry to set up")]
+        key: String,
+        #[arg(long, help = "Replace the codes the entry already has")]
+        replace: bool,
+        #[arg(
+            long,
+            help = "Read the setup key from standard input, e.g. from a QR code scanner"
+        )]
+        stdin: bool,
+        #[arg(
+            short,
+            long,
+            help = "Skip confirmation before storing the setup key in an unencrypted vault"
+        )]
+        yes: bool,
+    },
+
+    #[command(about = "Remove the two-factor codes of an entry, keeping its value")]
+    Remove {
+        #[arg(help = "The entry to remove codes from")]
+        key: String,
+        #[arg(short, long, help = "Skip confirmation prompt")]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug, Clone, Copy)]
@@ -489,6 +553,34 @@ mod tests {
             }
             _ => panic!("Expected Remove command with yes"),
         }
+    }
+
+    #[test]
+    fn otp_arguments() {
+        let otp = |args: &[&str]| match parse_cli(&[&["otp"], args].concat()).map(|c| c.command) {
+            Ok(Command::Otp(args)) => Ok(args),
+            Ok(_) => panic!("Expected otp"),
+            Err(error) => Err(error),
+        };
+        let args = otp(&["github", "-c"]).unwrap();
+        assert_eq!(args.key.as_deref(), Some("github"));
+        assert!(args.copy && !args.list && args.command.is_none());
+        assert!(otp(&["--list"]).unwrap().list);
+        assert!(otp(&[]).is_err());
+        assert!(otp(&["github", "--list"]).is_err());
+
+        assert!(matches!(
+            otp(&["add", "github", "--replace", "--stdin", "-y"]).unwrap().command,
+            Some(OtpCommand::Add { key, replace: true, stdin: true, yes: true }) if key == "github"
+        ));
+        assert!(matches!(
+            otp(&["remove", "github"]).unwrap().command,
+            Some(OtpCommand::Remove { key, yes: false }) if key == "github"
+        ));
+        // A setup key on the command line would stay in the shell history.
+        assert!(otp(&["add", "github", "JBSWY3DPEHPK3PXP"]).is_err());
+        // Entries named like a subcommand stay reachable, as with `tag`.
+        assert_eq!(otp(&["--", "add"]).unwrap().key.as_deref(), Some("add"));
     }
 
     #[test]
