@@ -767,6 +767,19 @@ impl State {
 
     /// Read and change the settings shared with the CLI in this file.
     pub fn with_config_file(mut self, file: Option<PathBuf>) -> Self {
+        if let (Some(handle), Some(path)) = (self.handle.clone(), &file)
+            && Config::read(path).is_ok_and(|config| config.updates.check)
+        {
+            let _ = rune::task::spawn("keyrex updates", move || {
+                if let Some(message) = keyrex::updates::check() {
+                    handle.update(move |state, tx| {
+                        if state.notice.is_none() {
+                            state.inform(message, tx);
+                        }
+                    });
+                }
+            });
+        }
         self.config_file = file;
         self
     }

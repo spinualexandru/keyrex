@@ -47,6 +47,24 @@ keyrex --config ~/.config/keyrex/work.toml list
 
 Set `RUST_LOG=debug` to see what KeyRex is doing.
 
+### Update notifications
+
+Update checks are off by default. To enable them, add this to `config.toml`:
+
+```toml
+[updates]
+check = true
+```
+
+The desktop app and CLI share one check per 24 hours, including failed attempts.
+At startup KeyRex requests the public `keyrex` package index from `index.crates.io`
+over HTTPS. No vault data or command arguments are sent. The desktop app checks
+in the background. The CLI checks only when stderr is a terminal, skips shell
+completions and uses a two-second request timeout.
+
+KeyRex tells you when a newer stable version is available. It never installs
+updates automatically. Set `check = false` to turn checks off again.
+
 ## Tags
 
 ```bash

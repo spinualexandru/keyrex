@@ -19,6 +19,9 @@
 //!
 //! [otp]
 //! unencrypted = "confirm"
+//!
+//! [updates]
+//! check = false
 //! ```
 
 use crate::storage;
@@ -86,12 +89,20 @@ pub struct OtpConfig {
     pub unencrypted: UnencryptedOtp,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub default: DefaultConfig,
     #[serde(default)]
     pub otp: OtpConfig,
+    #[serde(default)]
+    pub updates: UpdateConfig,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateConfig {
+    #[serde(default)]
+    pub check: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -149,13 +160,17 @@ impl Config {
         explicit_config_path.map_or_else(Self::get_config_file_path, Ok)
     }
 
-    /// Read the `[otp]` setting. A file that does not exist holds the default.
-    pub fn unencrypted_otp(file: &Path) -> Result<UnencryptedOtp, ConfigError> {
+    /// Read settings, using defaults when the file does not exist.
+    pub fn read(file: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(file) {
-            Ok(contents) => Ok(toml::from_str::<Config>(&contents)?.otp.unencrypted),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(UnencryptedOtp::default()),
+            Ok(contents) => Ok(toml::from_str(&contents)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    pub fn unencrypted_otp(file: &Path) -> Result<UnencryptedOtp, ConfigError> {
+        Ok(Self::read(file)?.otp.unencrypted)
     }
 
     /// Change the `[otp]` setting, creating the file if needed. The user maintains this file, so
@@ -251,6 +266,25 @@ mod tests {
         let file = directory.path().join("config.toml");
         fs::write(&file, contents).unwrap();
         (directory, file)
+    }
+
+    #[test]
+    fn update_checks_require_explicit_opt_in() {
+        for contents in [
+            "",
+            "[default]\npath = 'x'",
+            "[updates]",
+            "[updates]\ncheck = false",
+        ] {
+            let (_dir, file) = config(contents);
+            assert!(!Config::read(&file).unwrap().updates.check);
+        }
+        let (_dir, file) = config("[updates]\ncheck = true");
+        assert!(Config::read(&file).unwrap().updates.check);
+        fs::write(&file, "[updates]\ncheck = 'true'").unwrap();
+        assert!(Config::read(&file).is_err());
+        fs::remove_file(&file).unwrap();
+        assert!(!Config::read(&file).unwrap().updates.check);
     }
 
     /// It used to open the default vault, with only a warning in the log.

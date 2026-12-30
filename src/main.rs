@@ -8,6 +8,7 @@ use keyrex::crypto::{prompt_password, reset_attempts};
 use keyrex::logging;
 use keyrex::session;
 use keyrex::vault::Vault;
+use std::io::IsTerminal;
 use tracing::{debug, error, info};
 
 fn main() {
@@ -69,20 +70,29 @@ fn main() {
         }
     }
 
-    let unencrypted_otp =
-        match Config::file(cli.config.clone()).and_then(|file| Config::unencrypted_otp(&file)) {
-            Ok(setting) => setting,
-            Err(e) => {
-                error!(error = %e, "Failed to load configuration");
-                eprintln!(
-                    "{}",
-                    format!("✗ Failed to load configuration: {}", e)
-                        .red()
-                        .bold()
-                );
-                std::process::exit(1);
-            }
-        };
+    let config = match Config::file(cli.config.clone()).and_then(|file| Config::read(&file)) {
+        Ok(setting) => setting,
+        Err(e) => {
+            error!(error = %e, "Failed to load configuration");
+            eprintln!(
+                "{}",
+                format!("✗ Failed to load configuration: {}", e)
+                    .red()
+                    .bold()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    if config.updates.check
+        && !matches!(cli.command, Command::Keys)
+        && std::io::stderr().is_terminal()
+    {
+        if let Some(message) = keyrex::updates::check() {
+            eprintln!("{message}");
+        }
+    }
+    let unencrypted_otp = config.otp.unencrypted;
 
     if let Command::Vault { command } = cli.command {
         if let Err(error) = handle_vault_command(command, unencrypted_otp) {

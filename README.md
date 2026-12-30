@@ -20,6 +20,8 @@ cargo install --path . --bin keyrex --locked   # Terminal
 cargo install --path gui --locked              # Desktop app (optional)
 ```
 
+[Update notifications](docs/REFERENCE.md#update-notifications) are off by default.
+
 ## Quick start
 
 ```bash

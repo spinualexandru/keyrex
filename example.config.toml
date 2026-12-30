@@ -24,3 +24,8 @@ path = "${HOME}/.keyrex/vault.dat"
 #   "allow"   - store them without asking
 #   "refuse"  - never, not even with --yes
 unencrypted = "confirm"
+
+[updates]
+# Check crates.io for new stable versions once a day in the CLI and desktop app.
+# Shows a notification only. No vault data is sent.
+check = false

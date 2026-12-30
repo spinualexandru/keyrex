@@ -21,6 +21,7 @@ pub mod security;
 pub mod session;
 mod storage;
 pub mod unlocked;
+pub mod updates;
 pub mod vault;
 pub mod viewfinder;
 

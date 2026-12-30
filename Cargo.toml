@@ -29,6 +29,7 @@ rand = "0.10.5"
 rpassword = "7.5.5"
 rqrr = { version = "0.11.0", default-features = false }
 secrecy = { version = "0.10.3", features = ["serde"] }
+semver = "1.0"
 serde = { version = "1.0.230", features = ["derive", "serde_derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 sha1 = "0.11.0"
@@ -41,6 +42,7 @@ toml = "1.2.3"
 toml_edit = "0.25.22"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
